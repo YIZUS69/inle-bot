@@ -10,17 +10,52 @@ const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLat
 const pino = require('pino');
 const QRCode = require('qrcode');
 const qrcodeTerminal = require('qrcode-terminal');
-const { exec, spawn } = require('child_process');
+const { execFile, spawn } = require('child_process');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const cron = require('node-cron');
 const { Pool } = require('pg');
 
+// Cargar variables desde .env local si existe (sin dependencias externas)
+for (const envPath of [path.join(__dirname, '.env'), path.join(__dirname, '..', '.env')]) {
+    if (fs.existsSync(envPath)) {
+        try {
+            const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
+            for (const rawLine of lines) {
+                const line = rawLine.trim();
+                if (!line || line.startsWith('#') || !line.includes('=')) continue;
+                const idx = line.indexOf('=');
+                const k = line.slice(0, idx).trim();
+                const v = line.slice(idx + 1).trim().replace(/^["']|["']$/g, '');
+                if (k && !(k in process.env)) process.env[k] = v;
+            }
+        } catch (e) {}
+    }
+}
+
 const app = express();
 const PORT = process.env.PORT || 3000;
+const API_TOKEN = (process.env.WHATSAPP_API_TOKEN || '').trim();
+
+function requireApiAuth(req, res, next) {
+    if (!API_TOKEN) {
+        return res.status(503).json({ ok: false, error: 'WHATSAPP_API_TOKEN no configurado en el servidor.' });
+    }
+    const authHeader = req.headers.authorization || '';
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const headerToken = (req.headers['x-api-token'] || '').toString().trim();
+    const provided = bearer || headerToken;
+    const expectedBuf = Buffer.from(API_TOKEN);
+    const providedBuf = Buffer.from(provided);
+    if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
+        return res.status(401).json({ ok: false, error: 'No autorizado. Token inválido o faltante.' });
+    }
+    next();
+}
 
 // Configuración de PostgreSQL (Supabase) para persistencia permanente de sesión
-const DB_URL = process.env.DATABASE_URL || "postgresql://postgres.hvspefnnfeqtwarcabow:Cbv5EDr2x8DrJgIF@aws-1-us-east-2.pooler.supabase.com:5432/postgres";
+const DB_URL = (process.env.DATABASE_URL || "").trim();
 let pool = null;
 if (DB_URL) {
     try {
@@ -500,7 +535,7 @@ async function publicarEstadosHoy() {
 
     // 1. Ejecutar el generador de estados en Python para actualizar la tasa BCV
     const genRes = await new Promise((resolve) => {
-        exec('python3 generador_estados.py', { cwd: __dirname }, (error, stdout, stderr) => {
+        execFile('python3', ['generador_estados.py'], { cwd: __dirname }, (error, stdout, stderr) => {
             if (error) {
                 console.error('[Error generando estados]:', error.message || error);
                 if (stderr) console.error('[Detalle stderr]:', stderr);
@@ -646,15 +681,37 @@ app.get(['/', '/whatsapp'], async (req, res) => {
                 return '/whatsapp' + endpoint;
             }
 
+            function getAuthHeaders() {
+                const token = sessionStorage.getItem('wa_api_token') || '';
+                return token ? { 'Authorization': 'Bearer ' + token } : {};
+            }
+
+            async function fetchWithAuth(endpoint, options = {}) {
+                let headers = { ...(options.headers || {}), ...getAuthHeaders() };
+                let res = await fetch(getApiUrl(endpoint), { ...options, headers });
+                if (res.status === 404) {
+                    res = await fetch(endpoint, { ...options, headers });
+                }
+                if (res.status === 401) {
+                    const token = prompt('Ingrese el token de seguridad (WHATSAPP_API_TOKEN):');
+                    if (token) {
+                        sessionStorage.setItem('wa_api_token', token.trim());
+                        headers = { ...(options.headers || {}), 'Authorization': 'Bearer ' + token.trim() };
+                        res = await fetch(getApiUrl(endpoint), { ...options, headers });
+                        if (res.status === 404) {
+                            res = await fetch(endpoint, { ...options, headers });
+                        }
+                    }
+                }
+                return res;
+            }
+
             async function publicarEstadosAhora() {
                 const msg = document.getElementById('status-msg');
                 msg.innerText = '⏳ Consultando tasa BCV y subiendo los 3 estados a WhatsApp...';
                 msg.className = 'text-xs text-emerald-300 mt-3 font-semibold animate-pulse';
                 try {
-                    let res = await fetch(getApiUrl('/api/publicar-estados'), { method: 'POST' });
-                    if (!res.ok) {
-                        res = await fetch('/api/publicar-estados', { method: 'POST' });
-                    }
+                    const res = await fetchWithAuth('/api/publicar-estados', { method: 'POST' });
                     const data = await res.json();
                     if (data.ok) {
                         msg.innerText = '✅ ' + data.mensaje;
@@ -677,10 +734,7 @@ app.get(['/', '/whatsapp'], async (req, res) => {
                 msg.innerText = '⏳ Cerrando sesión de WhatsApp y limpiando conexión...';
                 msg.className = 'text-xs text-amber-300 mt-3 font-semibold animate-pulse';
                 try {
-                    let res = await fetch(getApiUrl('/api/cerrar-bot'), { method: 'POST' });
-                    if (!res.ok) {
-                        res = await fetch('/api/cerrar-bot', { method: 'POST' });
-                    }
+                    const res = await fetchWithAuth('/api/cerrar-bot', { method: 'POST' });
                     const data = await res.json();
                     if (data.ok) {
                         msg.innerText = '✅ Bot cerrado y desconectado con éxito. Recargando para nuevo QR...';
@@ -703,7 +757,7 @@ app.get(['/', '/whatsapp'], async (req, res) => {
 });
 
 // Endpoint para publicar estados
-app.post(['/api/publicar-estados', '/whatsapp/api/publicar-estados'], async (req, res) => {
+app.post(['/api/publicar-estados', '/whatsapp/api/publicar-estados'], requireApiAuth, async (req, res) => {
     try {
         const resultado = await publicarEstadosHoy();
         if (resultado.ok) {
@@ -717,7 +771,7 @@ app.post(['/api/publicar-estados', '/whatsapp/api/publicar-estados'], async (req
 });
 
 // Endpoint para cerrar sesión y desconectar el bot
-app.post(['/api/cerrar-bot', '/whatsapp/api/cerrar-bot', '/api/desconectar'], async (req, res) => {
+app.post(['/api/cerrar-bot', '/whatsapp/api/cerrar-bot', '/api/desconectar'], requireApiAuth, async (req, res) => {
     try {
         console.log('\n[SOLICITUD DE USUARIO] Cerrando bot y sesión de WhatsApp...');
         connectionStatus = 'desconectado';
@@ -759,23 +813,19 @@ app.post(['/api/cerrar-bot', '/whatsapp/api/cerrar-bot', '/api/desconectar'], as
 });
 
 // Endpoint para enviar documentos e informes firmados digitalmente a pacientes
-app.post(['/api/enviar-documento', '/whatsapp/api/enviar-documento'], async (req, res) => {
+app.post(['/api/enviar-documento', '/whatsapp/api/enviar-documento'], requireApiAuth, async (req, res) => {
     try {
         if (connectionStatus !== 'conectado' || !sock) {
             return res.status(400).json({ ok: false, error: "El bot de WhatsApp no está vinculado actualmente. Escanee el código QR en el panel." });
         }
-        const { telefono, filePath, fileName, caption, fileBase64 } = req.body;
+        const { telefono, fileName, caption, fileBase64 } = req.body;
         if (!telefono) {
             return res.status(400).json({ ok: false, error: "Falta el número de teléfono del paciente." });
         }
-        let fileBuffer;
-        if (fileBase64) {
-            fileBuffer = Buffer.from(fileBase64, 'base64');
-        } else if (filePath && fs.existsSync(filePath)) {
-            fileBuffer = fs.readFileSync(filePath);
-        } else {
-            return res.status(400).json({ ok: false, error: `El archivo de informe no existe o no fue suministrado.` });
+        if (!fileBase64 || typeof fileBase64 !== 'string') {
+            return res.status(400).json({ ok: false, error: "El archivo de informe (fileBase64) no fue suministrado." });
         }
+        const fileBuffer = Buffer.from(fileBase64, 'base64');
 
         const numLimpio = telefono.replace(/\D/g, '');
         const waNumber = numLimpio.startsWith('0') ? ('58' + numLimpio.substring(1)) : (numLimpio.startsWith('58') ? numLimpio : ('58' + numLimpio));
@@ -783,12 +833,13 @@ app.post(['/api/enviar-documento', '/whatsapp/api/enviar-documento'], async (req
 
         guardarContacto(jid);
 
-        const mime = (fileName && fileName.endsWith('.pdf')) || (filePath && filePath.endsWith('.pdf')) ? 'application/pdf' : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+        const safeFileName = path.basename(fileName || 'Informe_Medico.docx');
+        const mime = safeFileName.endsWith('.pdf') ? 'application/pdf' : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 
         await sock.sendMessage(jid, {
             document: fileBuffer,
             mimetype: mime,
-            fileName: fileName || (filePath ? path.basename(filePath) : 'Informe_Medico.docx'),
+            fileName: safeFileName,
             caption: caption || "Informe Médico - Diagnóstico Citopatológico INLE, C.A."
         });
 
@@ -801,7 +852,7 @@ app.post(['/api/enviar-documento', '/whatsapp/api/enviar-documento'], async (req
 });
 
 // Endpoint para enviar mensaje de texto a un paciente
-app.post(['/api/enviar-mensaje', '/whatsapp/api/enviar-mensaje'], async (req, res) => {
+app.post(['/api/enviar-mensaje', '/whatsapp/api/enviar-mensaje'], requireApiAuth, async (req, res) => {
     try {
         if (connectionStatus !== 'conectado' || !sock) {
             return res.status(400).json({ ok: false, error: "El bot de WhatsApp no está vinculado actualmente." });
@@ -831,7 +882,7 @@ app.get(['/api/pausas-bot', '/whatsapp/api/pausas-bot'], (req, res) => {
 });
 
 // Endpoint para pausar manualmente el bot para un número
-app.post(['/api/pausar-bot', '/whatsapp/api/pausar-bot'], (req, res) => {
+app.post(['/api/pausar-bot', '/whatsapp/api/pausar-bot'], requireApiAuth, (req, res) => {
     const { telefono, horas } = req.body;
     if (!telefono) {
         return res.status(400).json({ ok: false, error: "Indique el número de teléfono." });
@@ -842,7 +893,7 @@ app.post(['/api/pausar-bot', '/whatsapp/api/pausar-bot'], (req, res) => {
 });
 
 // Endpoint para reactivar el bot antes de que expiren las 24 horas
-app.post(['/api/despausar-bot', '/whatsapp/api/despausar-bot'], (req, res) => {
+app.post(['/api/despausar-bot', '/whatsapp/api/despausar-bot'], requireApiAuth, (req, res) => {
     const { telefono } = req.body;
     if (!telefono) {
         return res.status(400).json({ ok: false, error: "Indique el número de teléfono." });
