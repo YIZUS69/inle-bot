@@ -173,6 +173,16 @@ function estaEnPausa(jid) {
     return true;
 }
 
+function obtenerMedianocheSiguienteCaracas() {
+    // Caracas es UTC-4 todo el año; 00:00 del día siguiente en Caracas = 04:00 UTC del día siguiente
+    const ahoraCaracasMs = Date.now() - (4 * 60 * 60 * 1000);
+    const ahoraCaracas = new Date(ahoraCaracasMs);
+    const y = ahoraCaracas.getUTCFullYear();
+    const m = ahoraCaracas.getUTCMonth();
+    const d = ahoraCaracas.getUTCDate();
+    return Date.UTC(y, m, d + 1, 4, 0, 0, 0);
+}
+
 function pausarBot(jid, horas = 24) {
     if (!jid) return;
     const cleanId = jid.split(':')[0].replace(/[^0-9]/g, '');
@@ -181,6 +191,16 @@ function pausarBot(jid, horas = 24) {
     guardarPausas();
     const fechaExpira = new Date(expira).toLocaleString('es-VE', { timeZone: 'America/Caracas' });
     console.log(`🔇 [PAUSA DE BOT ACTIVADA] Paciente +${cleanId} silenciado por ${horas}h (hasta ${fechaExpira}).`);
+}
+
+function pausarHastaSiguienteDia(jid, motivo = 'Atención humana') {
+    if (!jid) return;
+    const cleanId = jid.split(':')[0].replace(/[^0-9]/g, '');
+    const expira = obtenerMedianocheSiguienteCaracas();
+    pausasBot[cleanId] = expira;
+    guardarPausas();
+    const fechaExpira = new Date(expira).toLocaleString('es-VE', { timeZone: 'America/Caracas' });
+    console.log(`🔇 [SILENCIO HASTA MAÑANA - ${motivo}] Paciente +${cleanId} silenciado hasta ${fechaExpira}. Solo se permitirá envío manual de PDF.`);
 }
 
 function despausarBot(jid) {
@@ -448,6 +468,16 @@ async function conectarWhatsApp() {
         console.log(`[Contactos sincronizados]: Guardados ${count} contactos para audiencia de estados.`);
     });
 
+    // Escuchar llamadas entrantes: no responder y silenciar chat hasta el día siguiente
+    sock.ev.on('call', async (calls) => {
+        for (const c of calls) {
+            if (c && c.from && !c.from.endsWith('@g.us') && !estaEnPausa(c.from)) {
+                console.log(`📞 [LLAMADA ENTRANTE DE +${c.from.split('@')[0]}] Sin respuesta automática; bot silenciado hasta mañana.`);
+                pausarHastaSiguienteDia(c.from, 'Llamada recibida');
+            }
+        }
+    });
+
     // Escuchar mensajes entrantes de pacientes
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
         if (type !== 'notify') return;
@@ -460,59 +490,66 @@ async function conectarWhatsApp() {
 
             guardarContacto(from);
 
-            const esImagen = !!(msg.message.imageMessage || msg.message.documentMessage);
-            const caption = (msg.message.imageMessage?.caption || msg.message.documentMessage?.caption || '').trim();
-            const texto = (msg.message.conversation ||
-                          msg.message.extendedTextMessage?.text ||
-                          caption ||
+            const m = msg.message.ephemeralMessage?.message ||
+                      msg.message.viewOnceMessage?.message ||
+                      msg.message.viewOnceMessageV2?.message ||
+                      msg.message.viewOnceMessageV2Extension?.message ||
+                      msg.message.documentWithCaptionMessage?.message ||
+                      msg.message;
+            const esMultimedia = !!(
+                m.imageMessage ||
+                m.audioMessage ||
+                m.videoMessage ||
+                m.documentMessage ||
+                m.stickerMessage ||
+                m.ptvMessage
+            );
+            const texto = (m.conversation ||
+                          m.extendedTextMessage?.text ||
                           '').trim();
 
             const remitente = from.split('@')[0];
             const nombre = msg.pushName || 'Paciente';
 
-            // CASO 0: Paciente en atención personalizada / humana activa (Bot silenciado por 24 horas)
+            // CASO 0: Paciente en silencio hasta el siguiente día (solo se permite envío manual de PDF desde SIAP)
             if (estaEnPausa(from)) {
                 const cleanId = remitente.replace(/[^0-9]/g, '');
                 const expiraObj = new Date(pausasBot[cleanId]);
                 const expiraStr = expiraObj.toLocaleString('es-VE', { timeZone: 'America/Caracas' });
-                console.log(`🔇 [BOT SILENCIADO] Mensaje de ${nombre} (+${remitente}) no respondido: atención humana activa hasta ${expiraStr}.`);
+                console.log(`🔇 [BOT SILENCIADO] Mensaje de ${nombre} (+${remitente}) ignorado hasta ${expiraStr}.`);
                 continue;
             }
 
-            // CASO 1: Paciente envió una foto o muestra sin caption
-            if (esImagen && !caption) {
-                console.log(`\n📸 [FOTO / MUESTRA RECIBIDA DE ${nombre} (+${remitente})]`);
-                try {
-                    const respuestas = cargarRespuestas();
-                    const respFoto = respuestas.recepcion_foto_muestra ||
-                        "📸 *¡Hemos recibido la foto de su orden médica / muestra! Muchas gracias.*\n\nNuestro equipo médico y la Dra. Aramís la evaluarán para indicarle el estudio exacto, presupuesto en divisas / bolívares (tasa BCV) y los requerimientos de entrega.\n\nPor favor, indíquenos también el nombre y cédula del paciente si no se aprecian en la foto.";
-                    await sock.sendMessage(from, { text: respFoto }, { quoted: msg });
-                } catch (err) {
-                    console.error('[Error respondiendo a foto]:', err);
-                }
+            // CASO 1: Paciente envió imagen, audio/nota de voz, documento, video o sticker -> NO responder y silenciar hasta mañana
+            if (esMultimedia) {
+                console.log(`📎 [MULTIMEDIA / ARCHIVO DE ${nombre} (+${remitente})] El bot no responde; queda a cargo del personal hasta mañana.`);
+                pausarHastaSiguienteDia(from, 'Multimedia/Archivo enviado');
                 continue;
             }
 
             if (!texto) continue;
 
-            console.log(`\n📩 [MENSAJE DE ${nombre} (+${remitente})]: "${texto}"${esImagen ? ' (con imagen adjunta)' : ''}`);
+            // CASO 2: Paciente pide hablar con la doctora o atención humana -> no responder y silenciar hasta mañana
+            const textoNorm = texto.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+            const pideDoctora = /(hablar.*(con|dra|doctora|aramis|alguien|persona|humano|encargad|recepcion)|comunicar.*con|pasar.*con|atender.*con|necesito.*(doctora|dra|aramis|hablar)|quiero.*(doctora|dra|aramis|hablar)|atencion humana|persona real|asesor)/.test(textoNorm);
+            if (pideDoctora || texto.trim() === '8') {
+                console.log(`👤 [SOLICITUD DE DOCTORA / HUMANO DE ${nombre} (+${remitente})] Sin respuesta automática; silenciando bot hasta mañana.`);
+                pausarHastaSiguienteDia(from, 'Pidió hablar con doctora/humano');
+                continue;
+            }
+
+            console.log(`\n📩 [MENSAJE DE ${nombre} (+${remitente})]: "${texto}"`);
 
             try {
-                // Si viene con imagen adjunta, consultar pasando el texto
-                const consulta = esImagen ? `${texto} foto muestra` : texto;
-                const respuesta = await consultarBotPython(consulta);
+                const respuesta = await consultarBotPython(texto);
                 console.log(`🤖 [RESPUESTA INLE]:\n${respuesta.substring(0, 100)}...\n`);
                 await sock.sendMessage(from, { text: respuesta }, { quoted: msg });
 
-                // Si la respuesta corresponde a atención humana / transferencia médica o el usuario eligió '8':
-                // Pausar automáticamente el bot para este paciente por 24 horas (1 día completo)
-                const esAtencionHumana = respuesta.includes("ATENCIÓN PERSONALIZADA") || 
-                                         respuesta.includes("Hemos registrado su solicitud para hablar con nuestro equipo") ||
-                                         texto.trim() === '8';
+                const esAtencionHumana = respuesta.includes("ATENCIÓN PERSONALIZADA") ||
+                                         respuesta.includes("Hemos registrado su solicitud para hablar con nuestro equipo");
 
                 if (esAtencionHumana) {
-                    pausarBot(from, 24);
-                    console.log(`👤 [TRANSFERENCIA A HUMANO] Bot silenciado 24h para +${remitente}. El personal del laboratorio puede conversar sin interferencias.`);
+                    pausarHastaSiguienteDia(from, 'Transferencia a humano');
                 }
             } catch (err) {
                 console.error('[Error respondiendo mensaje]:', err);
@@ -865,6 +902,11 @@ app.post(['/api/enviar-mensaje', '/whatsapp/api/enviar-mensaje'], requireApiAuth
         const numLimpio = telefono.replace(/\D/g, '');
         const waNumber = numLimpio.startsWith('0') ? ('58' + numLimpio.substring(1)) : (numLimpio.startsWith('58') ? numLimpio : ('58' + numLimpio));
         const jid = `${waNumber}@s.whatsapp.net`;
+
+        // Si el chat está silenciado hasta el día siguiente, no enviar mensajes automáticos de texto (solo PDFs manuales)
+        if (estaEnPausa(jid)) {
+            return res.json({ ok: false, silenciado: true, mensaje: `Chat +${waNumber} en silencio hasta mañana (solo se permite envío manual de PDF).` });
+        }
 
         guardarContacto(jid);
 
