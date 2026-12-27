@@ -849,6 +849,36 @@ app.post(['/api/cerrar-bot', '/whatsapp/api/cerrar-bot', '/api/desconectar'], re
     }
 });
 
+// Normaliza números venezolanos e internacionales al formato E.164 sin '+'
+function normalizarNumeroVE(telefono) {
+    let d = String(telefono || '').replace(/\D/g, '');
+    if (!d) return '';
+    if (d.startsWith('00')) d = d.slice(2);
+    if (d.startsWith('580')) d = '58' + d.slice(3);
+    if (d.startsWith('0')) return '58' + d.slice(1);
+    if (d.length === 10 && d.startsWith('4')) return '58' + d;
+    if (d.startsWith('58')) return d;
+    return d.length >= 11 ? d : ('58' + d);
+}
+
+async function resolverJidWhatsApp(telefono) {
+    const waNumber = normalizarNumeroVE(telefono);
+    const fallbackJid = `${waNumber}@s.whatsapp.net`;
+    if (!waNumber) return { waNumber: '', jid: '', exists: false };
+    try {
+        if (sock && typeof sock.onWhatsApp === 'function') {
+            const res = await sock.onWhatsApp(waNumber);
+            if (Array.isArray(res) && res.length > 0) {
+                return { waNumber, jid: res[0].jid || fallbackJid, exists: !!res[0].exists };
+            }
+            return { waNumber, jid: fallbackJid, exists: false };
+        }
+    } catch (e) {
+        console.log('[Aviso onWhatsApp fallback]:', e.message);
+    }
+    return { waNumber, jid: fallbackJid, exists: true };
+}
+
 // Endpoint para enviar documentos e informes firmados digitalmente a pacientes
 app.post(['/api/enviar-documento', '/whatsapp/api/enviar-documento'], requireApiAuth, async (req, res) => {
     try {
@@ -864,14 +894,18 @@ app.post(['/api/enviar-documento', '/whatsapp/api/enviar-documento'], requireApi
         }
         const fileBuffer = Buffer.from(fileBase64, 'base64');
 
-        const numLimpio = telefono.replace(/\D/g, '');
-        const waNumber = numLimpio.startsWith('0') ? ('58' + numLimpio.substring(1)) : (numLimpio.startsWith('58') ? numLimpio : ('58' + numLimpio));
-        const jid = `${waNumber}@s.whatsapp.net`;
+        const { waNumber, jid, exists } = await resolverJidWhatsApp(telefono);
+        if (!waNumber || waNumber.length < 10) {
+            return res.status(400).json({ ok: false, error: `Número de teléfono inválido: ${telefono}` });
+        }
+        if (!exists) {
+            return res.status(400).json({ ok: false, error: `El número +${waNumber} no parece tener cuenta activa de WhatsApp.` });
+        }
 
         guardarContacto(jid);
 
-        const safeFileName = path.basename(fileName || 'Informe_Medico.docx');
-        const mime = safeFileName.endsWith('.pdf') ? 'application/pdf' : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+        const safeFileName = path.basename(fileName || 'Informe_Medico.pdf');
+        const mime = safeFileName.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 
         await sock.sendMessage(jid, {
             document: fileBuffer,
@@ -880,7 +914,7 @@ app.post(['/api/enviar-documento', '/whatsapp/api/enviar-documento'], requireApi
             caption: caption || "Informe Médico - Diagnóstico Citopatológico INLE, C.A."
         });
 
-        console.log(`[OK] Informe '${fileName}' enviado exitosamente a +${waNumber}`);
+        console.log(`[OK] Informe '${safeFileName}' enviado exitosamente a +${waNumber} (${jid})`);
         res.json({ ok: true, mensaje: `Informe enviado con éxito a +${waNumber}` });
     } catch (e) {
         console.error('[Error enviando documento por WhatsApp]:', e);
@@ -899,9 +933,13 @@ app.post(['/api/enviar-mensaje', '/whatsapp/api/enviar-mensaje'], requireApiAuth
             return res.status(400).json({ ok: false, error: "Faltan parámetros (teléfono o mensaje)." });
         }
 
-        const numLimpio = telefono.replace(/\D/g, '');
-        const waNumber = numLimpio.startsWith('0') ? ('58' + numLimpio.substring(1)) : (numLimpio.startsWith('58') ? numLimpio : ('58' + numLimpio));
-        const jid = `${waNumber}@s.whatsapp.net`;
+        const { waNumber, jid, exists } = await resolverJidWhatsApp(telefono);
+        if (!waNumber || waNumber.length < 10) {
+            return res.status(400).json({ ok: false, error: `Número de teléfono inválido: ${telefono}` });
+        }
+        if (!exists) {
+            return res.status(400).json({ ok: false, error: `El número +${waNumber} no tiene WhatsApp activo.` });
+        }
 
         // Si el chat está silenciado hasta el día siguiente, no enviar mensajes automáticos de texto (solo PDFs manuales)
         if (estaEnPausa(jid)) {
@@ -911,6 +949,7 @@ app.post(['/api/enviar-mensaje', '/whatsapp/api/enviar-mensaje'], requireApiAuth
         guardarContacto(jid);
 
         await sock.sendMessage(jid, { text: mensaje });
+        console.log(`[OK] Mensaje de registro/notificación enviado a +${waNumber} (${jid})`);
         res.json({ ok: true, mensaje: `Mensaje enviado a +${waNumber}` });
     } catch (e) {
         res.status(500).json({ ok: false, error: e.message });
