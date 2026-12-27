@@ -511,7 +511,7 @@ async function conectarWhatsApp() {
             const remitente = from.split('@')[0];
             const nombre = msg.pushName || 'Paciente';
 
-            // CASO 0: Paciente en silencio hasta el siguiente día (solo se permite envío manual de PDF desde SIAP)
+            // CASO 0: Paciente en silencio hasta el siguiente día (solo se permite envío manual de PDF desde TORK)
             if (estaEnPausa(from)) {
                 const cleanId = remitente.replace(/[^0-9]/g, '');
                 const expiraObj = new Date(pausasBot[cleanId]);
