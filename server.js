@@ -223,6 +223,7 @@ function estaEnPausa(jid) {
     if (Date.now() > expira) {
         delete pausasBot[cleanId];
         guardarPausas();
+        deletePauseFromDB(cleanId).catch(() => {});
         return false;
     }
     return true;
@@ -241,9 +242,11 @@ function obtenerMedianocheSiguienteCaracas() {
 function pausarBot(jid, horas = 24) {
     if (!jid) return;
     const cleanId = jid.split(':')[0].replace(/[^0-9]/g, '');
+    if (!cleanId) return;
     const expira = Date.now() + (horas * 60 * 60 * 1000);
     pausasBot[cleanId] = expira;
     guardarPausas();
+    savePauseToDB(cleanId, expira).catch(() => {});
     const fechaExpira = new Date(expira).toLocaleString('es-VE', { timeZone: 'America/Caracas' });
     console.log(`🔇 [PAUSA DE BOT ACTIVADA] Paciente +${cleanId} silenciado por ${horas}h (hasta ${fechaExpira}).`);
 }
@@ -251,9 +254,11 @@ function pausarBot(jid, horas = 24) {
 function pausarHastaSiguienteDia(jid, motivo = 'Atención humana') {
     if (!jid) return;
     const cleanId = jid.split(':')[0].replace(/[^0-9]/g, '');
+    if (!cleanId) return;
     const expira = obtenerMedianocheSiguienteCaracas();
     pausasBot[cleanId] = expira;
     guardarPausas();
+    savePauseToDB(cleanId, expira).catch(() => {});
     const fechaExpira = new Date(expira).toLocaleString('es-VE', { timeZone: 'America/Caracas' });
     console.log(`🔇 [SILENCIO HASTA MAÑANA - ${motivo}] Paciente +${cleanId} silenciado hasta ${fechaExpira}. Solo se permitirá envío manual de PDF.`);
 }
@@ -261,11 +266,13 @@ function pausarHastaSiguienteDia(jid, motivo = 'Atención humana') {
 function despausarBot(jid) {
     if (!jid) return;
     const cleanId = jid.split(':')[0].replace(/[^0-9]/g, '');
+    if (!cleanId) return;
     if (pausasBot[cleanId]) {
         delete pausasBot[cleanId];
         guardarPausas();
         console.log(`🔊 [PAUSA DE BOT REMOVIDA] Bot reactivado para paciente +${cleanId}.`);
     }
+    deletePauseFromDB(cleanId).catch(() => {});
 }
 
 function cargarRespuestas() {
@@ -379,10 +386,48 @@ async function initSessionTable() {
             await pool.query('ALTER TABLE whatsapp_session ADD COLUMN IF NOT EXISTS key TEXT UNIQUE;');
             sessionKeyCol = 'key';
         }
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS whatsapp_pausas (
+                tel TEXT PRIMARY KEY,
+                expires_at BIGINT NOT NULL,
+                updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+            );
+        `);
+        await pool.query('DELETE FROM whatsapp_pausas WHERE expires_at < $1', [Date.now()]);
+        const pRes = await pool.query('SELECT tel, expires_at FROM whatsapp_pausas WHERE expires_at >= $1', [Date.now()]);
+        for (const row of (pRes.rows || [])) {
+            const exp = Number(row.expires_at);
+            if (row.tel && Number.isFinite(exp)) {
+                pausasBot[row.tel] = Math.max(Number(pausasBot[row.tel] || 0), exp);
+            }
+        }
+        guardarPausas();
         console.log(`[Supabase Auth] Tabla whatsapp_session verificada en Supabase (columna='${sessionKeyCol}').`);
     } catch (e) {
         console.error('[Error initSessionTable]:', e.message);
         addWaLog('db_init_error', { error: e.message });
+    }
+}
+
+async function savePauseToDB(cleanId, expiresAt) {
+    if (!pool || !cleanId) return;
+    try {
+        await pool.query(`
+            INSERT INTO whatsapp_pausas (tel, expires_at, updated_at)
+            VALUES ($1, $2, NOW())
+            ON CONFLICT (tel) DO UPDATE SET expires_at = EXCLUDED.expires_at, updated_at = NOW();
+        `, [cleanId, Math.trunc(expiresAt)]);
+    } catch (e) {
+        console.error('[Error savePauseToDB]:', e.message);
+    }
+}
+
+async function deletePauseFromDB(cleanId) {
+    if (!pool || !cleanId) return;
+    try {
+        await pool.query('DELETE FROM whatsapp_pausas WHERE tel = $1', [cleanId]);
+    } catch (e) {
+        console.error('[Error deletePauseFromDB]:', e.message);
     }
 }
 
@@ -438,8 +483,16 @@ async function syncAllSessionFilesToDB(authDir) {
             for (const fileName of files) {
                 if (fileName.endsWith('.tmp')) continue;
                 const filePath = path.join(authDir, fileName);
-                if (fs.statSync(filePath).isFile()) {
-                    const fileData = fs.readFileSync(filePath, 'utf-8');
+                let fileData = null;
+                try {
+                    const st = fs.statSync(filePath);
+                    if (!st.isFile()) continue;
+                    fileData = fs.readFileSync(filePath, 'utf-8');
+                } catch (fe) {
+                    if (fe.code === 'ENOENT') continue;
+                    throw fe;
+                }
+                if (fileData !== null) {
                     await pool.query(`
                         INSERT INTO whatsapp_session ("${sessionKeyCol}", data, updated_at)
                         VALUES ($1, $2, NOW())
@@ -573,20 +626,11 @@ async function conectarWhatsApp() {
         }
     });
 
-    // Registrar contactos cuando se sincronicen
-    sock.ev.on('contacts.upsert', (contacts) => {
-        if (Array.isArray(contacts)) {
-            for (const c of contacts) {
-                if (c && c.id) guardarContacto(c.id);
-            }
-        }
-    });
-
     // Sincronizar libreta de contactos y chats del teléfono para difusión de estados
     sock.ev.on('contacts.upsert', (contacts) => {
-        if (!contacts) return;
+        if (!Array.isArray(contacts)) return;
         for (const c of contacts) {
-            if (c.id && !c.id.includes('@g.us') && !c.id.includes('broadcast')) {
+            if (c && c.id && !c.id.includes('@g.us') && !c.id.includes('broadcast')) {
                 guardarContacto(c.id);
             }
         }
@@ -1165,8 +1209,8 @@ app.get(['/api/verificar-whatsapp', '/whatsapp/api/verificar-whatsapp'], require
     }
 });
 
-// Endpoint para consultar las pausas activas del bot (atención personalizada)
-app.get(['/api/pausas-bot', '/whatsapp/api/pausas-bot'], (req, res) => {
+// Endpoint protegido para consultar las pausas activas del bot (atención personalizada)
+app.get(['/api/pausas-bot', '/whatsapp/api/pausas-bot'], requireApiAuth, (req, res) => {
     cargarPausas();
     res.json({ ok: true, pausas: pausasBot });
 });
