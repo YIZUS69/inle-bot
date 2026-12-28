@@ -6,7 +6,6 @@
  */
 
 const express = require('express');
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } = require('@whiskeysockets/baileys');
 const pino = require('pino');
 const QRCode = require('qrcode');
 const qrcodeTerminal = require('qrcode-terminal');
@@ -16,6 +15,15 @@ const fs = require('fs');
 const path = require('path');
 const cron = require('node-cron');
 const { Pool } = require('pg');
+
+// @whiskeysockets/baileys v7+ es ESM puro; se carga de forma asíncrona con import()
+let baileysModPromise = null;
+async function getBaileys() {
+    if (!baileysModPromise) {
+        baileysModPromise = import('@whiskeysockets/baileys');
+    }
+    return baileysModPromise;
+}
 
 // Cargar variables desde .env local si existe (sin dependencias externas)
 for (const envPath of [path.join(__dirname, '.env'), path.join(__dirname, '..', '.env')]) {
@@ -90,6 +98,38 @@ let sock = null;
 let lastQR = null;
 let connectionStatus = 'desconectado'; // 'desconectado', 'esperando_qr', 'conectado'
 let connectedPhone = '';
+let waNormalizedHelper = null;
+
+// Cache de mensajes enviados para responder solicitudes retry-receipt de Signal/Baileys
+const sentMessagesCache = new Map();
+function storeSentMessage(msgObj) {
+    try {
+        const id = msgObj?.key?.id;
+        if (!id || !msgObj?.message) return;
+        sentMessagesCache.set(id, msgObj.message);
+        if (sentMessagesCache.size > 500) {
+            const firstKey = sentMessagesCache.keys().next().value;
+            if (firstKey) sentMessagesCache.delete(firstKey);
+        }
+    } catch (e) {}
+}
+
+// Registro en memoria de los últimos eventos y envíos (sin exponer teléfonos completos)
+const waDeliveryLogs = [];
+function maskPhone(tel) {
+    const d = String(tel || '').replace(/\D/g, '');
+    return d.length > 4 ? `***${d.slice(-4)}` : (d || 'n/a');
+}
+function addWaLog(event, detail) {
+    waDeliveryLogs.push({
+        time: new Date().toISOString(),
+        event,
+        ...detail,
+    });
+    if (waDeliveryLogs.length > 60) {
+        waDeliveryLogs.shift();
+    }
+}
 
 // Captions para los 3 estados oficiales de WhatsApp
 const CAPTIONS = {
@@ -112,9 +152,24 @@ try {
     console.error('[Aviso contactos]:', e.message);
 }
 
+function normalizeAnyJid(jid) {
+    if (!jid || typeof jid !== 'string') return '';
+    if (typeof waNormalizedHelper === 'function') {
+        try {
+            return waNormalizedHelper(jid) || jid;
+        } catch (e) {}
+    }
+    const atIdx = jid.indexOf('@');
+    if (atIdx === -1) return `${jid}@s.whatsapp.net`;
+    const userPart = jid.slice(0, atIdx).split(':')[0];
+    const domainPart = jid.slice(atIdx + 1);
+    return `${userPart}@${domainPart}`;
+}
+
 function guardarContacto(jid) {
     if (!jid || jid.includes('@g.us') || jid.includes('broadcast')) return;
-    const cleanJid = jid.split(':')[0] + '@s.whatsapp.net';
+    const cleanJid = normalizeAnyJid(jid);
+    if (!cleanJid.endsWith('@s.whatsapp.net') && !cleanJid.endsWith('@lid')) return;
     if (!knownContacts.has(cleanJid)) {
         knownContacts.add(cleanJid);
         try {
@@ -294,19 +349,50 @@ function consultarBotPython(texto) {
 // ==============================================================================
 // PERSISTENCIA DE SESIÓN EN SUPABASE (Evita tener que reescanear el QR en Render)
 // ==============================================================================
+let sessionKeyCol = 'key'; // Detectado automáticamente ('key' o 'id') según esquema real en Supabase
+let sessionSyncRunning = false;
+let sessionSyncPending = false;
+
 async function initSessionTable() {
     if (!pool) return;
     try {
-        await pool.query(`
-            CREATE TABLE IF NOT EXISTS whatsapp_session (
-                id VARCHAR(255) PRIMARY KEY,
-                data TEXT NOT NULL,
-                updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-            );
+        const colsRes = await pool.query(`
+            SELECT column_name
+            FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = 'whatsapp_session';
         `);
-        console.log('[Supabase Auth] Tabla whatsapp_session verificada en Supabase.');
+        const cols = (colsRes.rows || []).map(r => r.column_name);
+        if (cols.length === 0) {
+            await pool.query(`
+                CREATE TABLE IF NOT EXISTS whatsapp_session (
+                    key TEXT PRIMARY KEY,
+                    data TEXT NOT NULL,
+                    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+                );
+            `);
+            sessionKeyCol = 'key';
+        } else if (cols.includes('key')) {
+            sessionKeyCol = 'key';
+        } else if (cols.includes('id')) {
+            sessionKeyCol = 'id';
+        } else {
+            await pool.query('ALTER TABLE whatsapp_session ADD COLUMN IF NOT EXISTS key TEXT UNIQUE;');
+            sessionKeyCol = 'key';
+        }
+        console.log(`[Supabase Auth] Tabla whatsapp_session verificada en Supabase (columna='${sessionKeyCol}').`);
     } catch (e) {
         console.error('[Error initSessionTable]:', e.message);
+        addWaLog('db_init_error', { error: e.message });
+    }
+}
+
+async function clearSessionFromDB() {
+    if (!pool) return;
+    try {
+        await pool.query('DELETE FROM whatsapp_session');
+        console.log('[OK] Sesión eliminada de Supabase.');
+    } catch (e) {
+        console.error('[Error clearSessionFromDB]:', e.message);
     }
 }
 
@@ -316,61 +402,126 @@ async function restoreSessionFromDB(authDir) {
         if (!fs.existsSync(authDir)) {
             fs.mkdirSync(authDir, { recursive: true });
         }
-        const res = await pool.query('SELECT id, data FROM whatsapp_session');
+        const res = await pool.query(`SELECT "${sessionKeyCol}" AS k, data FROM whatsapp_session`);
         if (res.rows && res.rows.length > 0) {
             console.log(`[Supabase Auth] 📥 Restaurando ${res.rows.length} archivos de sesión desde Supabase...`);
             for (const row of res.rows) {
-                const filePath = path.join(authDir, row.id);
+                const safeName = path.basename(String(row.k || ''));
+                if (!safeName) continue;
+                const filePath = path.join(authDir, safeName);
                 fs.writeFileSync(filePath, row.data, 'utf-8');
             }
             console.log('[Supabase Auth] ✅ Sesión de WhatsApp restaurada con éxito desde la nube.');
+            addWaLog('session_restored', { count: res.rows.length, col: sessionKeyCol });
         } else {
             console.log('[Supabase Auth] No hay sesión previa en Supabase. Esperando primer escaneo de QR.');
         }
     } catch (e) {
         console.error('[Error restoreSessionFromDB]:', e.message);
+        addWaLog('session_restore_error', { error: e.message });
     }
 }
 
 async function syncAllSessionFilesToDB(authDir) {
     if (!pool) return;
+    if (sessionSyncRunning) {
+        sessionSyncPending = true;
+        return;
+    }
+    sessionSyncRunning = true;
     try {
-        if (!fs.existsSync(authDir)) return;
-        const files = fs.readdirSync(authDir);
-        for (const fileName of files) {
-            const filePath = path.join(authDir, fileName);
-            if (fs.statSync(filePath).isFile()) {
-                const fileData = fs.readFileSync(filePath, 'utf-8');
-                await pool.query(`
-                    INSERT INTO whatsapp_session (id, data, updated_at)
-                    VALUES ($1, $2, NOW())
-                    ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW();
-                `, [fileName, fileData]);
+        do {
+            sessionSyncPending = false;
+            if (!fs.existsSync(authDir)) break;
+            const files = fs.readdirSync(authDir);
+            let synced = 0;
+            for (const fileName of files) {
+                if (fileName.endsWith('.tmp')) continue;
+                const filePath = path.join(authDir, fileName);
+                if (fs.statSync(filePath).isFile()) {
+                    const fileData = fs.readFileSync(filePath, 'utf-8');
+                    await pool.query(`
+                        INSERT INTO whatsapp_session ("${sessionKeyCol}", data, updated_at)
+                        VALUES ($1, $2, NOW())
+                        ON CONFLICT ("${sessionKeyCol}") DO UPDATE SET data = EXCLUDED.data, updated_at = NOW();
+                    `, [fileName, fileData]);
+                    synced++;
+                }
             }
-        }
-        console.log(`[Supabase Auth] 💾 ${files.length} archivos de sesión respaldados en Supabase.`);
+            console.log(`[Supabase Auth] 💾 ${synced} archivos de sesión respaldados en Supabase.`);
+        } while (sessionSyncPending);
     } catch (e) {
         console.error('[Error syncAllSessionFilesToDB]:', e.message);
+        addWaLog('session_sync_error', { error: e.message });
+    } finally {
+        sessionSyncRunning = false;
     }
 }
 
 /**
- * Inicia la conexión de WhatsApp con Baileys.
+ * Inicia la conexión de WhatsApp con Baileys v7.
  */
 async function conectarWhatsApp() {
+    const {
+        default: makeWASocketDefault,
+        makeWASocket: makeWASocketNamed,
+        useMultiFileAuthState,
+        DisconnectReason,
+        fetchLatestWaWebVersion,
+        fetchLatestBaileysVersion,
+        makeCacheableSignalKeyStore,
+        jidNormalizedUser,
+        Browsers,
+    } = await getBaileys();
+
+    const createSocket = makeWASocketNamed || makeWASocketDefault;
+    waNormalizedHelper = jidNormalizedUser || null;
+
     const authDir = path.join(__dirname, 'auth_info_baileys');
     await initSessionTable();
     await restoreSessionFromDB(authDir);
 
     const { state, saveCreds } = await useMultiFileAuthState(authDir);
-    const { version } = await fetchLatestBaileysVersion();
 
-    sock = makeWASocket({
-        version,
-        logger: pino({ level: 'silent' }),
-        auth: state,
+    let waVersionInfo;
+    try {
+        if (typeof fetchLatestWaWebVersion === 'function') {
+            waVersionInfo = await fetchLatestWaWebVersion();
+        }
+        if (!waVersionInfo?.version || waVersionInfo?.error) {
+            waVersionInfo = await fetchLatestBaileysVersion();
+        }
+    } catch (e) {
+        waVersionInfo = await fetchLatestBaileysVersion().catch(() => ({ version: [2, 3000, 1060042243], isLatest: false }));
+    }
+    const waVersion = waVersionInfo?.version || [2, 3000, 1060042243];
+    console.log(`[Baileys v7] Usando WhatsApp Web v${waVersion.join('.')} (isLatest=${!!waVersionInfo?.isLatest})`);
+
+    const waLogger = pino({ level: 'error' });
+    const cachedKeys = typeof makeCacheableSignalKeyStore === 'function'
+        ? makeCacheableSignalKeyStore(state.keys, waLogger)
+        : state.keys;
+
+    sock = createSocket({
+        version: waVersion,
+        logger: waLogger,
+        auth: {
+            creds: state.creds,
+            keys: cachedKeys,
+        },
         printQRInTerminal: false,
-        browser: ['INLE Laboratorio', 'Chrome', '1.0.0']
+        browser: Browsers?.macOS ? Browsers.macOS('Chrome') : ['Mac OS', 'Chrome', '14.4.1'],
+        defaultQueryTimeoutMs: 60000,
+        connectTimeoutMs: 60000,
+        mediaUploadTimeoutMs: 60000,
+        syncFullHistory: false,
+        markOnlineOnConnect: false,
+        getMessage: async (key) => {
+            if (key?.id && sentMessagesCache.has(key.id)) {
+                return sentMessagesCache.get(key.id);
+            }
+            return { conversation: '' };
+        },
     });
 
     sock.ev.on('creds.update', async () => {
@@ -386,7 +537,7 @@ async function conectarWhatsApp() {
             connectionStatus = 'esperando_qr';
             console.log('\n=============================================================');
             console.log(' 📲 ESCANEE ESTE CÓDIGO QR CON EL WHATSAPP DE LA DOCTORA:');
-            console.log(' (O abra https://inle.duckdns.org/whatsapp en su navegador)');
+            console.log(' (O abra https://inle-whatsapp-bot.onrender.com en su navegador)');
             console.log('=============================================================\n');
             qrcodeTerminal.generate(qr, { small: true });
         }
@@ -394,25 +545,28 @@ async function conectarWhatsApp() {
         if (connection === 'open') {
             connectionStatus = 'conectado';
             lastQR = null;
-            connectedPhone = sock.user?.id ? sock.user.id.split(':')[0] : 'Conectado';
+            connectedPhone = sock.user?.id ? sock.user.id.split(':')[0].split('@')[0] : 'Conectado';
             console.log(`\n[OK] WhatsApp Conectado exitosamente. Teléfono: +${connectedPhone}`);
+            addWaLog('connection_open', { phone: maskPhone(connectedPhone), waVersion: waVersion.join('.') });
             if (sock.user?.id) guardarContacto(sock.user.id);
             syncAllSessionFilesToDB(authDir).catch(() => {});
         }
 
         if (connection === 'close') {
             const statusCode = lastDisconnect?.error?.output?.statusCode;
+            const errMsg = lastDisconnect?.error?.message || '';
             const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
             connectionStatus = 'desconectado';
-            console.log(`[Aviso] Conexión cerrada (${statusCode}). Reconectando: ${shouldReconnect}`);
+            console.log(`[Aviso] Conexión cerrada (${statusCode} ${errMsg}). Reconectando: ${shouldReconnect}`);
+            addWaLog('connection_close', { statusCode, errMsg, shouldReconnect });
 
             if (shouldReconnect) {
-                setTimeout(conectarWhatsApp, 3000);
+                setTimeout(conectarWhatsApp, 4000);
             } else {
                 console.log('[Aviso] Sesión cerrada. Limpiando credenciales para nuevo QR...');
                 try {
                     fs.rmSync(authDir, { recursive: true, force: true });
-                    if (pool) pool.query('DELETE FROM whatsapp_session').catch(() => {});
+                    await clearSessionFromDB();
                 } catch (e) {}
                 setTimeout(conectarWhatsApp, 2000);
             }
@@ -486,9 +640,12 @@ async function conectarWhatsApp() {
             if (!msg.message || msg.key.fromMe) continue;
 
             const from = msg.key.remoteJid;
+            const fromAlt = msg.key.remoteJidAlt || msg.key.senderPn || '';
+            const replyTarget = fromAlt && fromAlt.endsWith('@s.whatsapp.net') ? fromAlt : from;
             if (!from || from.endsWith('@g.us') || from.includes('broadcast')) continue;
 
             guardarContacto(from);
+            if (fromAlt) guardarContacto(fromAlt);
 
             const m = msg.message.ephemeralMessage?.message ||
                       msg.message.viewOnceMessage?.message ||
@@ -508,13 +665,13 @@ async function conectarWhatsApp() {
                           m.extendedTextMessage?.text ||
                           '').trim();
 
-            const remitente = from.split('@')[0];
+            const remitente = replyTarget.split('@')[0];
             const nombre = msg.pushName || 'Paciente';
 
             // CASO 0: Paciente en silencio hasta el siguiente día (solo se permite envío manual de PDF desde TORK)
-            if (estaEnPausa(from)) {
+            if (estaEnPausa(from) || (fromAlt && estaEnPausa(fromAlt))) {
                 const cleanId = remitente.replace(/[^0-9]/g, '');
-                const expiraObj = new Date(pausasBot[cleanId]);
+                const expiraObj = new Date(pausasBot[cleanId] || Date.now());
                 const expiraStr = expiraObj.toLocaleString('es-VE', { timeZone: 'America/Caracas' });
                 console.log(`🔇 [BOT SILENCIADO] Mensaje de ${nombre} (+${remitente}) ignorado hasta ${expiraStr}.`);
                 continue;
@@ -524,6 +681,7 @@ async function conectarWhatsApp() {
             if (esMultimedia) {
                 console.log(`📎 [MULTIMEDIA / ARCHIVO DE ${nombre} (+${remitente})] El bot no responde; queda a cargo del personal hasta mañana.`);
                 pausarHastaSiguienteDia(from, 'Multimedia/Archivo enviado');
+                if (fromAlt) pausarHastaSiguienteDia(fromAlt, 'Multimedia/Archivo enviado');
                 continue;
             }
 
@@ -535,6 +693,7 @@ async function conectarWhatsApp() {
             if (pideDoctora || texto.trim() === '8') {
                 console.log(`👤 [SOLICITUD DE DOCTORA / HUMANO DE ${nombre} (+${remitente})] Sin respuesta automática; silenciando bot hasta mañana.`);
                 pausarHastaSiguienteDia(from, 'Pidió hablar con doctora/humano');
+                if (fromAlt) pausarHastaSiguienteDia(fromAlt, 'Pidió hablar con doctora/humano');
                 continue;
             }
 
@@ -543,13 +702,15 @@ async function conectarWhatsApp() {
             try {
                 const respuesta = await consultarBotPython(texto);
                 console.log(`🤖 [RESPUESTA INLE]:\n${respuesta.substring(0, 100)}...\n`);
-                await sock.sendMessage(from, { text: respuesta }, { quoted: msg });
+                const sentReply = await sock.sendMessage(from, { text: respuesta }, { quoted: msg });
+                storeSentMessage(sentReply);
 
                 const esAtencionHumana = respuesta.includes("ATENCIÓN PERSONALIZADA") ||
                                          respuesta.includes("Hemos registrado su solicitud para hablar con nuestro equipo");
 
                 if (esAtencionHumana) {
                     pausarHastaSiguienteDia(from, 'Transferencia a humano');
+                    if (fromAlt) pausarHastaSiguienteDia(fromAlt, 'Transferencia a humano');
                 }
             } catch (err) {
                 console.error('[Error respondiendo mensaje]:', err);
@@ -599,7 +760,7 @@ async function publicarEstadosHoy() {
     }
 
     // Preparar lista de destinatarios (en multi-device se requiere statusJidList)
-    const myJid = sock.user?.id ? (sock.user.id.split(':')[0] + '@s.whatsapp.net') : null;
+    const myJid = sock.user?.id ? normalizeAnyJid(sock.user.id) : null;
     const recipients = Array.from(knownContacts);
     if (myJid && !recipients.includes(myJid)) {
         recipients.push(myJid);
@@ -833,10 +994,7 @@ app.post(['/api/cerrar-bot', '/whatsapp/api/cerrar-bot', '/api/desconectar'], re
             fs.rmSync(authDir, { recursive: true, force: true });
             console.log('[OK] Credenciales locales eliminadas.');
         }
-        if (pool) {
-            await pool.query('DELETE FROM whatsapp_session').catch(() => {});
-            console.log('[OK] Sesión eliminada de Supabase.');
-        }
+        await clearSessionFromDB();
 
         setTimeout(() => {
             conectarWhatsApp();
@@ -864,17 +1022,24 @@ function normalizarNumeroVE(telefono) {
 async function resolverJidWhatsApp(telefono) {
     const waNumber = normalizarNumeroVE(telefono);
     const fallbackJid = `${waNumber}@s.whatsapp.net`;
-    if (!waNumber) return { waNumber: '', jid: '', exists: false };
+    if (!waNumber || waNumber.length < 10) return { waNumber: '', jid: '', exists: false };
     try {
         if (sock && typeof sock.onWhatsApp === 'function') {
-            const res = await sock.onWhatsApp(waNumber);
+            const timeoutPromise = new Promise((_, rej) => setTimeout(() => rej(new Error('onWhatsApp timeout')), 8000));
+            const res = await Promise.race([sock.onWhatsApp('+' + waNumber), timeoutPromise]);
             if (Array.isArray(res) && res.length > 0) {
-                return { waNumber, jid: res[0].jid || fallbackJid, exists: !!res[0].exists };
+                const r0 = res[0];
+                if (r0.exists) {
+                    return { waNumber, jid: r0.jid || fallbackJid, lid: r0.lid || null, exists: true };
+                }
+                return { waNumber, jid: fallbackJid, exists: false };
             }
-            return { waNumber, jid: fallbackJid, exists: false };
+            // Si WhatsApp devuelve [] por restricciones o caché, continuar con fallback E.164
+            addWaLog('onwhatsapp_empty_fallback', { phone: maskPhone(waNumber) });
         }
     } catch (e) {
         console.log('[Aviso onWhatsApp fallback]:', e.message);
+        addWaLog('onwhatsapp_err_fallback', { phone: maskPhone(waNumber), error: e.message });
     }
     return { waNumber, jid: fallbackJid, exists: true };
 }
@@ -883,6 +1048,7 @@ async function resolverJidWhatsApp(telefono) {
 app.post(['/api/enviar-documento', '/whatsapp/api/enviar-documento'], requireApiAuth, async (req, res) => {
     try {
         if (connectionStatus !== 'conectado' || !sock) {
+            addWaLog('doc_rejected_offline', { status: connectionStatus });
             return res.status(400).json({ ok: false, error: "El bot de WhatsApp no está vinculado actualmente. Escanee el código QR en el panel." });
         }
         const { telefono, fileName, caption, fileBase64 } = req.body;
@@ -893,12 +1059,17 @@ app.post(['/api/enviar-documento', '/whatsapp/api/enviar-documento'], requireApi
             return res.status(400).json({ ok: false, error: "El archivo de informe (fileBase64) no fue suministrado." });
         }
         const fileBuffer = Buffer.from(fileBase64, 'base64');
+        if (!fileBuffer.length) {
+            return res.status(400).json({ ok: false, error: "El archivo adjunto está vacío." });
+        }
 
         const { waNumber, jid, exists } = await resolverJidWhatsApp(telefono);
         if (!waNumber || waNumber.length < 10) {
+            addWaLog('doc_invalid_phone', { phone: maskPhone(telefono) });
             return res.status(400).json({ ok: false, error: `Número de teléfono inválido: ${telefono}` });
         }
         if (!exists) {
+            addWaLog('doc_not_on_wa', { phone: maskPhone(waNumber) });
             return res.status(400).json({ ok: false, error: `El número +${waNumber} no parece tener cuenta activa de WhatsApp.` });
         }
 
@@ -907,17 +1078,20 @@ app.post(['/api/enviar-documento', '/whatsapp/api/enviar-documento'], requireApi
         const safeFileName = path.basename(fileName || 'Informe_Medico.pdf');
         const mime = safeFileName.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 
-        await sock.sendMessage(jid, {
+        const sentDoc = await sock.sendMessage(jid, {
             document: fileBuffer,
             mimetype: mime,
             fileName: safeFileName,
             caption: caption || "Informe Médico - Diagnóstico Citopatológico INLE, C.A."
         });
+        storeSentMessage(sentDoc);
 
         console.log(`[OK] Informe '${safeFileName}' enviado exitosamente a +${waNumber} (${jid})`);
-        res.json({ ok: true, mensaje: `Informe enviado con éxito a +${waNumber}` });
+        addWaLog('doc_sent_ok', { phone: maskPhone(waNumber), fileName: safeFileName, bytes: fileBuffer.length, msgId: sentDoc?.key?.id || '' });
+        res.json({ ok: true, mensaje: `Informe enviado con éxito a +${waNumber}`, messageId: sentDoc?.key?.id || '' });
     } catch (e) {
         console.error('[Error enviando documento por WhatsApp]:', e);
+        addWaLog('doc_send_error', { phone: maskPhone(req.body?.telefono), error: e.message });
         res.status(500).json({ ok: false, error: e.message });
     }
 });
@@ -926,6 +1100,7 @@ app.post(['/api/enviar-documento', '/whatsapp/api/enviar-documento'], requireApi
 app.post(['/api/enviar-mensaje', '/whatsapp/api/enviar-mensaje'], requireApiAuth, async (req, res) => {
     try {
         if (connectionStatus !== 'conectado' || !sock) {
+            addWaLog('msg_rejected_offline', { status: connectionStatus });
             return res.status(400).json({ ok: false, error: "El bot de WhatsApp no está vinculado actualmente." });
         }
         const { telefono, mensaje } = req.body;
@@ -935,22 +1110,56 @@ app.post(['/api/enviar-mensaje', '/whatsapp/api/enviar-mensaje'], requireApiAuth
 
         const { waNumber, jid, exists } = await resolverJidWhatsApp(telefono);
         if (!waNumber || waNumber.length < 10) {
+            addWaLog('msg_invalid_phone', { phone: maskPhone(telefono) });
             return res.status(400).json({ ok: false, error: `Número de teléfono inválido: ${telefono}` });
         }
         if (!exists) {
+            addWaLog('msg_not_on_wa', { phone: maskPhone(waNumber) });
             return res.status(400).json({ ok: false, error: `El número +${waNumber} no tiene WhatsApp activo.` });
         }
 
         // Si el chat está silenciado hasta el día siguiente, no enviar mensajes automáticos de texto (solo PDFs manuales)
-        if (estaEnPausa(jid)) {
+        if (estaEnPausa(jid) || estaEnPausa(waNumber)) {
+            addWaLog('msg_silenced', { phone: maskPhone(waNumber) });
             return res.json({ ok: false, silenciado: true, mensaje: `Chat +${waNumber} en silencio hasta mañana (solo se permite envío manual de PDF).` });
         }
 
         guardarContacto(jid);
 
-        await sock.sendMessage(jid, { text: mensaje });
+        const sentText = await sock.sendMessage(jid, { text: mensaje });
+        storeSentMessage(sentText);
         console.log(`[OK] Mensaje de registro/notificación enviado a +${waNumber} (${jid})`);
-        res.json({ ok: true, mensaje: `Mensaje enviado a +${waNumber}` });
+        addWaLog('msg_sent_ok', { phone: maskPhone(waNumber), msgId: sentText?.key?.id || '' });
+        res.json({ ok: true, mensaje: `Mensaje enviado a +${waNumber}`, messageId: sentText?.key?.id || '' });
+    } catch (e) {
+        addWaLog('msg_send_error', { phone: maskPhone(req.body?.telefono), error: e.message });
+        res.status(500).json({ ok: false, error: e.message });
+    }
+});
+
+// Endpoint de diagnóstico protegido: consultar si un número existe en WhatsApp y ver últimos logs
+app.get(['/api/wa-logs', '/whatsapp/api/wa-logs'], requireApiAuth, (req, res) => {
+    res.json({
+        ok: true,
+        connectionStatus,
+        connectedPhone: maskPhone(connectedPhone),
+        sessionKeyCol,
+        logs: waDeliveryLogs,
+    });
+});
+
+app.get(['/api/verificar-whatsapp', '/whatsapp/api/verificar-whatsapp'], requireApiAuth, async (req, res) => {
+    const tel = req.query.telefono || '';
+    if (connectionStatus !== 'conectado' || !sock) {
+        return res.status(400).json({ ok: false, error: 'Bot desconectado', connectionStatus });
+    }
+    try {
+        const waNumber = normalizarNumeroVE(tel);
+        if (!waNumber || waNumber.length < 10) {
+            return res.status(400).json({ ok: false, error: 'Número inválido' });
+        }
+        const raw = await sock.onWhatsApp('+' + waNumber);
+        res.json({ ok: true, waNumber, result: raw });
     } catch (e) {
         res.status(500).json({ ok: false, error: e.message });
     }
