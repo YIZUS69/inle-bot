@@ -20,6 +20,8 @@ Versión Final Perfeccionada:
 
 import os
 import sys
+import re
+import ssl
 import json
 import urllib.request
 import datetime
@@ -99,33 +101,93 @@ def get_microscope_watermark(size=(1050, 1050), opacity=0.18):
         return None
 
 def obtener_tasas_bcv():
-    tasas = {
-        "usd": 896.12,
-        "eur": 1004.96,
-        "fecha": datetime.datetime.now().strftime("%Y-%m-%d"),
-        "fecha_texto": "Viernes, 06 de Noviembre de 2026"
-    }
-
+    tz_ve = datetime.timezone(datetime.timedelta(hours=-4))
+    ahora = datetime.datetime.now(tz_ve)
     dias_semana = {0: "Lunes", 1: "Martes", 2: "Miércoles", 3: "Jueves", 4: "Viernes", 5: "Sábado", 6: "Domingo"}
     meses = {1: "Enero", 2: "Febrero", 3: "Marzo", 4: "Abril", 5: "Mayo", 6: "Junio", 7: "Julio", 8: "Agosto", 9: "Septiembre", 10: "Octubre", 11: "Noviembre", 12: "Diciembre"}
-    ahora = datetime.datetime.now()
-    tasas["fecha_texto"] = f"{dias_semana[ahora.weekday()]}, {ahora.day:02d} de {meses[ahora.month]} de {ahora.year}"
 
+    tasas = {
+        "usd": 949.22,
+        "eur": 1004.96,
+        "fecha": ahora.strftime("%Y-%m-%d"),
+        "fecha_texto": f"{dias_semana[ahora.weekday()]}, {ahora.day:02d} de {meses[ahora.month]} de {ahora.year}"
+    }
+
+    tasa_json_path = os.path.join(BASE_DIR, "ultima_tasa_bcv.json")
+    if os.path.exists(tasa_json_path):
+        try:
+            with open(tasa_json_path, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+                tasas["usd"] = float(saved.get("usd", tasas["usd"]))
+                tasas["eur"] = float(saved.get("eur", tasas["eur"]))
+        except Exception:
+            pass
+
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+
+    # Fuente 1: BCV oficial directo (scraping de la página real del BCV)
+    bcv_ok = False
     try:
-        req_usd = urllib.request.Request("https://ve.dolarapi.com/v1/dolares/oficial", headers={'User-Agent': 'Mozilla/5.0'})
-        with urllib.request.urlopen(req_usd, timeout=5) as response:
-            data_usd = json.loads(response.read().decode('utf-8'))
-            tasas["usd"] = round(float(data_usd.get("promedio", 896.12)), 2)
+        req_bcv = urllib.request.Request("https://www.bcv.org.ve/", headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'})
+        with urllib.request.urlopen(req_bcv, timeout=8, context=ctx) as resp:
+            html = resp.read().decode('utf-8', errors='ignore')
+            m_usd = re.search(r'id="dolar"[\s\S]*?<strong[^>]*>\s*([\d.,]+)\s*</strong>', html)
+            m_eur = re.search(r'id="euro"[\s\S]*?<strong[^>]*>\s*([\d.,]+)\s*</strong>', html)
+            if m_usd:
+                val = float(m_usd.group(1).replace('.', '').replace(',', '.'))
+                if val > 100:
+                    tasas["usd"] = round(val, 2)
+                    bcv_ok = True
+            if m_eur:
+                val = float(m_eur.group(1).replace('.', '').replace(',', '.'))
+                if val > 100:
+                    tasas["eur"] = round(val, 2)
+        if bcv_ok:
+            print(f"[OK] Tasas obtenidas directo de BCV: USD {tasas['usd']} Bs | EUR {tasas['eur']} Bs")
+    except Exception as e:
+        print(f"[BCV Directo] No disponible ({e}), intentando APIs mirror...")
 
-        req_eur = urllib.request.Request("https://ve.dolarapi.com/v1/euros/oficial", headers={'User-Agent': 'Mozilla/5.0'})
-        with urllib.request.urlopen(req_eur, timeout=5) as response:
-            data_eur = json.loads(response.read().decode('utf-8'))
-            tasas["eur"] = round(float(data_eur.get("promedio", 1004.96)), 2)
-        print(f"[OK] Tasas obtenidas online: USD {tasas['usd']} Bs | EUR {tasas['eur']} Bs")
-    except Exception:
-        print("[Aviso] Usando tasas oficiales registradas en el sistema.")
+    # Fuente 2: exchangerate-api (respaldo preciso)
+    if not bcv_ok:
+        try:
+            req_xr = urllib.request.Request("https://api.exchangerate-api.com/v4/latest/USD", headers={'User-Agent': 'Mozilla/5.0'})
+            with urllib.request.urlopen(req_xr, timeout=5, context=ctx) as resp:
+                xr_data = json.loads(resp.read().decode('utf-8'))
+                ves_rate = xr_data.get("rates", {}).get("VES")
+                eur_rate = xr_data.get("rates", {}).get("EUR")
+                if ves_rate and float(ves_rate) > 100:
+                    tasas["usd"] = round(float(ves_rate), 2)
+                    bcv_ok = True
+                if ves_rate and eur_rate and float(eur_rate) > 0:
+                    tasas["eur"] = round(float(ves_rate) / float(eur_rate), 2)
+            if bcv_ok:
+                print(f"[OK] Tasas obtenidas de exchangerate-api: USD {tasas['usd']} Bs | EUR {tasas['eur']} Bs")
+        except Exception as e:
+            print(f"[exchangerate-api] No disponible ({e})")
 
-    with open(os.path.join(BASE_DIR, "ultima_tasa_bcv.json"), "w", encoding="utf-8") as f:
+    # Fuente 3: dolarapi.com (último recurso)
+    if not bcv_ok:
+        try:
+            req_usd = urllib.request.Request("https://ve.dolarapi.com/v1/dolares/oficial", headers={'User-Agent': 'Mozilla/5.0'})
+            with urllib.request.urlopen(req_usd, timeout=5, context=ctx) as response:
+                data_usd = json.loads(response.read().decode('utf-8'))
+                if data_usd.get("promedio"):
+                    tasas["usd"] = round(float(data_usd["promedio"]), 2)
+                    bcv_ok = True
+
+            req_eur = urllib.request.Request("https://ve.dolarapi.com/v1/euros/oficial", headers={'User-Agent': 'Mozilla/5.0'})
+            with urllib.request.urlopen(req_eur, timeout=5, context=ctx) as response:
+                data_eur = json.loads(response.read().decode('utf-8'))
+                if data_eur.get("promedio"):
+                    tasas["eur"] = round(float(data_eur["promedio"]), 2)
+            if bcv_ok:
+                print(f"[OK] Tasas obtenidas de DolarAPI: USD {tasas['usd']} Bs | EUR {tasas['eur']} Bs")
+        except Exception as e:
+            print(f"[Aviso] DolarAPI no disponible ({e}). Usando tasas de respaldo.")
+
+    with open(tasa_json_path, "w", encoding="utf-8") as f:
         json.dump(tasas, f, ensure_ascii=False, indent=2)
 
     return tasas
