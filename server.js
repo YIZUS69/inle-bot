@@ -1166,10 +1166,11 @@ app.post(['/api/enviar-mensaje', '/whatsapp/api/enviar-mensaje'], requireApiAuth
             return res.status(400).json({ ok: false, error: `El número +${waNumber} no tiene WhatsApp activo.` });
         }
 
-        // Si el chat está silenciado hasta el día siguiente, no enviar mensajes automáticos de texto (solo PDFs manuales)
-        if (estaEnPausa(jid) || estaEnPausa(waNumber)) {
+        // Los mensajes enviados explícitamente desde SIAP (/api/enviar-mensaje) son notificaciones oficiales
+        // del sistema y NO deben ser bloqueados por la pausa del chatbot conversacional.
+        if (req.body?.respetarPausa === true && (estaEnPausa(jid) || estaEnPausa(waNumber))) {
             addWaLog('msg_silenced', { phone: maskPhone(waNumber) });
-            return res.json({ ok: false, silenciado: true, mensaje: `Chat +${waNumber} en silencio hasta mañana (solo se permite envío manual de PDF).` });
+            return res.json({ ok: false, silenciado: true, mensaje: `Chat +${waNumber} en silencio hasta mañana.` });
         }
 
         guardarContacto(jid);
