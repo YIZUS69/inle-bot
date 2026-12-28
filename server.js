@@ -169,7 +169,7 @@ function normalizeAnyJid(jid) {
 function guardarContacto(jid) {
     if (!jid || jid.includes('@g.us') || jid.includes('broadcast')) return;
     const cleanJid = normalizeAnyJid(jid);
-    if (!cleanJid.endsWith('@s.whatsapp.net') && !cleanJid.endsWith('@lid')) return;
+    if (!cleanJid.endsWith('@s.whatsapp.net')) return;
     if (!knownContacts.has(cleanJid)) {
         knownContacts.add(cleanJid);
         try {
@@ -803,16 +803,19 @@ async function publicarEstadosHoy() {
         return { ok: false, error: "No se encontraron imágenes en la carpeta de estados." };
     }
 
-    // Preparar lista de destinatarios (en multi-device se requiere statusJidList)
+    // Preparar lista de destinatarios (en Baileys v7 multi-device se requiere statusJidList con JIDs @s.whatsapp.net)
     const myJid = sock.user?.id ? normalizeAnyJid(sock.user.id) : null;
-    const recipients = Array.from(knownContacts);
-    if (myJid && !recipients.includes(myJid)) {
+    const recipients = Array.from(knownContacts).filter(j => typeof j === 'string' && j.endsWith('@s.whatsapp.net'));
+    if (myJid && myJid.endsWith('@s.whatsapp.net') && !recipients.includes(myJid)) {
         recipients.push(myJid);
     }
-    // Si la lista solo tiene 1 persona (el remitente), no usamos statusJidList restrictivo
-    const sendOptions = recipients.length > 1 ? { statusJidList: recipients } : {};
+    if (recipients.length === 0) {
+        return { ok: false, error: "No hay destinatarios válidos (@s.whatsapp.net) para publicar estados." };
+    }
+    const sendOptions = { statusJidList: recipients };
 
     let subidos = 0;
+    let lastError = null;
     for (const archivo of archivos) {
         const rutaImg = path.join(estadosDir, archivo);
         const caption = CAPTIONS[archivo] || "Diagnóstico Citopatológico INLE, C.A.";
@@ -828,12 +831,13 @@ async function publicarEstadosHoy() {
             console.log(`    [OK] Estado '${archivo}' publicado exitosamente.`);
             await new Promise(r => setTimeout(r, 2000));
         } catch (e) {
-            console.error(`    [Error subiendo ${archivo}]:`, e.message || e);
+            lastError = e?.message || String(e);
+            console.error(`    [Error subiendo ${archivo}]:`, lastError);
         }
     }
 
     console.log(`[FIN] Proceso completado. Subidos ${subidos}/${archivos.length} estados.\n`);
-    return { ok: subidos > 0, subidos, total: archivos.length };
+    return { ok: subidos > 0, subidos, total: archivos.length, error: subidos === 0 ? (lastError || "No se pudo subir ningún estado.") : undefined };
 }
 
 // Programador Cron: Todos los días a las 00:00 (Medianoche hora Venezuela)
