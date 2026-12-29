@@ -1,21 +1,9 @@
 # -*- coding: utf-8 -*-
 """
-Generador de Estados de WhatsApp - Diagnóstico Citopatológico INLE, C.A.
-Versión Final Perfeccionada:
-- Incluye textualmente los 6 "Procesamientos de:" del cartel original:
-  • Citomorfológico
-  • Bloque celulares
-  • Tipificación de VPH
-  • Inmunohistoquímica
-  • Citologías
-  • Biopsias
-- CERO texto amontonado: estructura espaciosa con 30-40px de separación entre bloques.
-- ZONA SEGURA DE WHATSAPP:
-  * Superior (0 a 195 px): libre de texto para foto de perfil, nombre y hora.
-  * Inferior (1630 a 1920 px): libre de texto para barra de responder y botones de like/reacción.
-  * Área útil: Y = 195 a Y = 1630 px.
-- Paleta Oficial: Verde Institucional (#1b6b3e) + Rojo Vinotinto (#881c2c) + Blanco Limpio.
-- Silueta de Microscopio claramente perceptible (18% opacidad).
+Generador Minimalista de Estados de WhatsApp - Diagnóstico Citopatológico INLE, C.A.
+- Paleta armónica con el nuevo logo oficial (Verde Lima #B4FE2E, Coral #F85E56, Grafito #18181B).
+- Solo Dólar Oficial B.C.V. (USD) con Fecha Valor oficial obtenida de bcv.org.ve (sin Euro).
+- Zona segura WhatsApp Status: 1080x1920 px (contenido limpio entre Y=195 y Y=1640 px).
 """
 
 import os
@@ -29,7 +17,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 if sys.platform == "win32":
     try:
-        sys.stdout.reconfigure(encoding='utf-8')
+        sys.stdout.reconfigure(encoding="utf-8")
     except Exception:
         pass
 
@@ -37,38 +25,49 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 OUTPUT_DIR = os.path.join(BASE_DIR, "estados_hoy")
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-# Buscar logo en BASE_DIR primero o en las carpetas hermanas
 LOGO_PATH = os.path.join(BASE_DIR, "logo_oficial.png")
 if not os.path.exists(LOGO_PATH):
     LOGO_PATH = os.path.join(BASE_DIR, "..", "PAGINA_WEB_INLE", "assets", "logo_oficial.png")
 
-# Colores Oficiales INLE
-COLOR_VERDE = "#1b6b3e"        # Verde institucional clínico
-COLOR_VINOTINTO = "#881c2c"    # Rojo vinotinto oficial
-COLOR_VINOTINTO_BG = "#fdf2f4" # Fondo suave vinotinto
-COLOR_VERDE_BG = "#f0fdf4"     # Fondo suave verde
-COLOR_TEXTO_OSCURO = "#09101d" # Carbón oscuro nítido
-COLOR_GRIS_MEDIO = "#4b5563"   # Gris medio legible
+# Paleta Minimalista derivada del nuevo Logo Oficial INLE
+COLOR_BG = "#FAFAFA"           # Blanco cálido limpio
+COLOR_CARD = "#FFFFFF"         # Tarjeta blanca pura
+COLOR_INK = "#18181B"          # Carbón intenso legible
+COLOR_MUTED = "#52525B"        # Gris grafito suave
+COLOR_SUBTLE = "#E4E4E7"       # Borde sutil minimalista
+COLOR_LIMA = "#B4FE2E"         # Verde lima oficial del logo
+COLOR_LIMA_DARK = "#365314"    # Verde oliva oscuro (texto legible sobre lima claro)
+COLOR_LIMA_SOFT = "#F3FDE2"    # Tinte lima muy suave
+COLOR_CORAL = "#F85E56"        # Coral oficial del logo
+COLOR_CORAL_DARK = "#991B1B"   # Coral profundo legible
+COLOR_CORAL_SOFT = "#FEF2F2"   # Tinte coral muy suave
 
-def get_font(name="segoeuib.ttf", size=36):
-    """Busca fuentes en Windows o en Linux (Ubuntu) transparentemente."""
-    # 1. En Windows
-    win_fonts = os.path.join(os.environ.get('WINDIR', 'C:\\Windows'), 'Fonts')
+
+def get_font(size=36, bold=True):
+    """Carga fuentes regulares o negritas limpiamente en Windows y Linux."""
+    win_fonts = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
     if os.path.exists(win_fonts):
-        p = os.path.join(win_fonts, name)
-        if os.path.exists(p):
-            return ImageFont.truetype(p, int(size))
-        p_alt = os.path.join(win_fonts, "arialbd.ttf" if "b" in name else "arial.ttf")
-        if os.path.exists(p_alt):
-            return ImageFont.truetype(p_alt, int(size))
+        candidates = (
+            ["segoeuib.ttf", "arialbd.ttf"] if bold else ["segoeui.ttf", "arial.ttf"]
+        )
+        for cname in candidates:
+            p = os.path.join(win_fonts, cname)
+            if os.path.exists(p):
+                return ImageFont.truetype(p, int(size))
 
-    # 2. En Linux / Ubuntu
-    linux_candidates = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-        "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
-    ]
+    linux_candidates = (
+        [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+        ]
+        if bold
+        else [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+        ]
+    )
     for lp in linux_candidates:
         if os.path.exists(lp):
             try:
@@ -78,45 +77,60 @@ def get_font(name="segoeuib.ttf", size=36):
 
     return ImageFont.load_default()
 
-def draw_rounded_rect(draw, bbox, radius, fill, outline=None, width=1):
-    draw.rounded_rectangle(bbox, radius=radius, fill=fill, outline=outline, width=int(width))
 
 def formatear_monto_ve(monto):
-    parts = f"{monto:,.2f}".split(".")
-    entero = parts[0].replace(",", ".")
-    decimal = parts[1]
-    return f"{entero},{decimal}"
+    parts = f"{float(monto):,.2f}".split(".")
+    return f"{parts[0].replace(',', '.')},{parts[1]}"
 
-def get_microscope_watermark(size=(1050, 1050), opacity=0.14):
-    """Marca de agua del microscopio extrayendo trazos oscuros (compatible con fondo opaco o transparente)."""
-    if not os.path.exists(LOGO_PATH):
-        return None
-    try:
-        logo = Image.open(LOGO_PATH).convert("RGBA")
-        # Extraer solo píxeles oscuros (silueta del microscopio/óvalo) y ignorar fondos claros/bicolor
-        r, g, b, orig_a = logo.split()
-        gray = logo.convert("L")
-        ink_mask = gray.point(lambda v: 255 if v < 95 else 0)
-        # Combinar con el canal alfa original por si el logo tuviera transparencia
-        ink_alpha = Image.composite(ink_mask, Image.new("L", logo.size, 0), orig_a)
-        scaled_alpha = ink_alpha.point(lambda v: int(v * opacity))
-        tinted = Image.new("RGBA", logo.size, (27, 107, 62, 255))
-        tinted.putalpha(scaled_alpha)
-        return tinted.resize(size, Image.Resampling.LANCZOS)
-    except Exception:
-        return None
 
-def obtener_tasas_bcv():
+def _normalizar_fecha_valor_bcv(raw_text, fallback_texto):
+    """Convierte 'Martes, 29 Diciembre 2026' a 'Martes, 29 de Diciembre de 2026'."""
+    cleaned = " ".join(re.sub(r"<[^>]+>", " ", str(raw_text or "")).split()).strip()
+    if not cleaned:
+        return fallback_texto
+    m = re.match(r"^([A-Za-zÁÉÍÓÚáéíóúñÑ]+,?\s+\d{1,2})\s+(?:de\s+)?([A-Za-zÁÉÍÓÚáéíóú]+)\s+(?:de\s+)?(\d{4})$", cleaned, re.I)
+    if m:
+        dia_part, mes_part, anio_part = m.groups()
+        if "," not in dia_part and " " in dia_part:
+            p = dia_part.split(None, 1)
+            dia_part = f"{p[0]}, {p[1]}"
+        return f"{dia_part.title()} de {mes_part.capitalize()} de {anio_part}"
+    return cleaned
+
+
+def _fetch_text_quick(url, timeout_sec=10):
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout_sec, context=ctx) as resp:
+        chunks = []
+        deadline = datetime.datetime.now().timestamp() + timeout_sec
+        while datetime.datetime.now().timestamp() < deadline:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks).decode("utf-8", errors="ignore")
+
+
+def obtener_tasa_bcv():
     tz_ve = datetime.timezone(datetime.timedelta(hours=-4))
     ahora = datetime.datetime.now(tz_ve)
     dias_semana = {0: "Lunes", 1: "Martes", 2: "Miércoles", 3: "Jueves", 4: "Viernes", 5: "Sábado", 6: "Domingo"}
-    meses = {1: "Enero", 2: "Febrero", 3: "Marzo", 4: "Abril", 5: "Mayo", 6: "Junio", 7: "Julio", 8: "Agosto", 9: "Septiembre", 10: "Octubre", 11: "Noviembre", 12: "Diciembre"}
+    meses = {
+        1: "Enero", 2: "Febrero", 3: "Marzo", 4: "Abril", 5: "Mayo", 6: "Junio",
+        7: "Julio", 8: "Agosto", 9: "Septiembre", 10: "Octubre", 11: "Noviembre", 12: "Diciembre",
+    }
+    fecha_hoy_texto = f"{dias_semana[ahora.weekday()]}, {ahora.day:02d} de {meses[ahora.month]} de {ahora.year}"
 
-    tasas = {
-        "usd": 949.22,
-        "eur": 1004.96,
+    tasa = {
+        "usd": 950.05,
         "fecha": ahora.strftime("%Y-%m-%d"),
-        "fecha_texto": f"{dias_semana[ahora.weekday()]}, {ahora.day:02d} de {meses[ahora.month]} de {ahora.year}"
+        "fecha_texto": fecha_hoy_texto,
     }
 
     tasa_json_path = os.path.join(BASE_DIR, "ultima_tasa_bcv.json")
@@ -124,189 +138,230 @@ def obtener_tasas_bcv():
         try:
             with open(tasa_json_path, "r", encoding="utf-8") as f:
                 saved = json.load(f)
-                tasas["usd"] = float(saved.get("usd", tasas["usd"]))
-                tasas["eur"] = float(saved.get("eur", tasas["eur"]))
+                if saved.get("usd"):
+                    tasa["usd"] = float(saved["usd"])
         except Exception:
             pass
 
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-
-    # Fuente 1: BCV oficial directo (scraping de la página real del BCV)
+    # Fuente 1: BCV oficial directo (USD + Fecha Valor) con límite de tiempo estricto
     bcv_ok = False
     try:
-        req_bcv = urllib.request.Request("https://www.bcv.org.ve/", headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'})
-        with urllib.request.urlopen(req_bcv, timeout=8, context=ctx) as resp:
-            html = resp.read().decode('utf-8', errors='ignore')
-            m_usd = re.search(r'id="dolar"[\s\S]*?<strong[^>]*>\s*([\d.,]+)\s*</strong>', html)
-            m_eur = re.search(r'id="euro"[\s\S]*?<strong[^>]*>\s*([\d.,]+)\s*</strong>', html)
-            if m_usd:
-                val = float(m_usd.group(1).replace('.', '').replace(',', '.'))
-                if val > 100:
-                    tasas["usd"] = round(val, 2)
-                    bcv_ok = True
-            if m_eur:
-                val = float(m_eur.group(1).replace('.', '').replace(',', '.'))
-                if val > 100:
-                    tasas["eur"] = round(val, 2)
+        html = _fetch_text_quick("https://www.bcv.org.ve/", timeout_sec=10)
+        m_usd = re.search(r'id="dolar"[\s\S]*?<strong[^>]*>\s*([\d.,]+)\s*</strong>', html)
+        if m_usd:
+            val = float(m_usd.group(1).replace(".", "").replace(",", "."))
+            if val > 50:
+                tasa["usd"] = round(val, 2)
+                bcv_ok = True
+        m_fv = re.search(
+            r'Fecha\s+Valor[\s\S]{0,220}?class="date-display-single"[^>]*>([\s\S]*?)</span>',
+            html,
+            re.I,
+        )
+        if m_fv:
+            tasa["fecha_texto"] = _normalizar_fecha_valor_bcv(m_fv.group(1), fecha_hoy_texto)
         if bcv_ok:
-            print(f"[OK] Tasas obtenidas directo de BCV: USD {tasas['usd']} Bs | EUR {tasas['eur']} Bs")
+            print(f"[OK] Tasa BCV directa: USD {tasa['usd']} Bs. ({tasa['fecha_texto']})")
     except Exception as e:
-        print(f"[BCV Directo] No disponible ({e}), intentando APIs mirror...")
+        print(f"[BCV Directo] No disponible ({e}), intentando respaldos...")
 
-    # Fuente 2: exchangerate-api (respaldo preciso)
+    # Fuente 2: exchangerate-api
     if not bcv_ok:
         try:
-            req_xr = urllib.request.Request("https://api.exchangerate-api.com/v4/latest/USD", headers={'User-Agent': 'Mozilla/5.0'})
-            with urllib.request.urlopen(req_xr, timeout=5, context=ctx) as resp:
-                xr_data = json.loads(resp.read().decode('utf-8'))
-                ves_rate = xr_data.get("rates", {}).get("VES")
-                eur_rate = xr_data.get("rates", {}).get("EUR")
-                if ves_rate and float(ves_rate) > 100:
-                    tasas["usd"] = round(float(ves_rate), 2)
-                    bcv_ok = True
-                if ves_rate and eur_rate and float(eur_rate) > 0:
-                    tasas["eur"] = round(float(ves_rate) / float(eur_rate), 2)
+            xr_data = json.loads(_fetch_text_quick("https://api.exchangerate-api.com/v4/latest/USD", timeout_sec=6))
+            ves_rate = xr_data.get("rates", {}).get("VES")
+            if ves_rate and float(ves_rate) > 50:
+                tasa["usd"] = round(float(ves_rate), 2)
+                bcv_ok = True
             if bcv_ok:
-                print(f"[OK] Tasas obtenidas de exchangerate-api: USD {tasas['usd']} Bs | EUR {tasas['eur']} Bs")
+                print(f"[OK] Tasa respaldo exchangerate-api: USD {tasa['usd']} Bs.")
         except Exception as e:
             print(f"[exchangerate-api] No disponible ({e})")
 
-    # Fuente 3: dolarapi.com (último recurso)
+    # Fuente 3: dolarapi.com
     if not bcv_ok:
         try:
-            req_usd = urllib.request.Request("https://ve.dolarapi.com/v1/dolares/oficial", headers={'User-Agent': 'Mozilla/5.0'})
-            with urllib.request.urlopen(req_usd, timeout=5, context=ctx) as response:
-                data_usd = json.loads(response.read().decode('utf-8'))
-                if data_usd.get("promedio"):
-                    tasas["usd"] = round(float(data_usd["promedio"]), 2)
-                    bcv_ok = True
-
-            req_eur = urllib.request.Request("https://ve.dolarapi.com/v1/euros/oficial", headers={'User-Agent': 'Mozilla/5.0'})
-            with urllib.request.urlopen(req_eur, timeout=5, context=ctx) as response:
-                data_eur = json.loads(response.read().decode('utf-8'))
-                if data_eur.get("promedio"):
-                    tasas["eur"] = round(float(data_eur["promedio"]), 2)
+            da_data = json.loads(_fetch_text_quick("https://ve.dolarapi.com/v1/dolares/oficial", timeout_sec=6))
+            if da_data.get("promedio"):
+                tasa["usd"] = round(float(da_data["promedio"]), 2)
+                bcv_ok = True
             if bcv_ok:
-                print(f"[OK] Tasas obtenidas de DolarAPI: USD {tasas['usd']} Bs | EUR {tasas['eur']} Bs")
+                print(f"[OK] Tasa respaldo DolarAPI: USD {tasa['usd']} Bs.")
         except Exception as e:
-            print(f"[Aviso] DolarAPI no disponible ({e}). Usando tasas de respaldo.")
+            print(f"[Aviso] DolarAPI no disponible ({e}). Usando respaldo local.")
 
     with open(tasa_json_path, "w", encoding="utf-8") as f:
-        json.dump(tasas, f, ensure_ascii=False, indent=2)
+        json.dump(tasa, f, ensure_ascii=False, indent=2)
 
-    return tasas
+    return tasa
 
-def crear_lienzo_base():
-    """Lienzo blanco con detalles verde/vinotinto y silueta de microscopio visible."""
-    img = Image.new("RGBA", (1080, 1920), "#ffffff")
+
+def get_microscope_watermark(size=(760, 760), opacity=0.06):
+    """Marca de agua ultra sutil solo con el trazo del microscopio del logo."""
+    if not os.path.exists(LOGO_PATH):
+        return None
+    try:
+        logo = Image.open(LOGO_PATH).convert("RGBA")
+        _, _, _, orig_a = logo.split()
+        gray = logo.convert("L")
+        ink_mask = gray.point(lambda v: 255 if v < 95 else 0)
+        ink_alpha = Image.composite(ink_mask, Image.new("L", logo.size, 0), orig_a)
+        scaled_alpha = ink_alpha.point(lambda v: int(v * opacity))
+        tinted = Image.new("RGBA", logo.size, (24, 24, 27, 255))
+        tinted.putalpha(scaled_alpha)
+        return tinted.resize(size, Image.Resampling.LANCZOS)
+    except Exception:
+        return None
+
+
+def crear_lienzo_minimalista():
+    """Lienzo amplio 1080x1920 minimalista con líneas finas bicolor del nuevo logo."""
+    img = Image.new("RGBA", (1080, 1920), COLOR_BG)
     draw = ImageDraw.Draw(img)
 
-    # Franjas decorativas
-    draw.rectangle([(0, 0), (540, 14)], fill=COLOR_VERDE)
-    draw.rectangle([(540, 0), (1080, 14)], fill=COLOR_VINOTINTO)
+    # Franjas superiores e inferiores estilizadas con colores del logo
+    draw.rectangle([(0, 0), (540, 12)], fill=COLOR_LIMA)
+    draw.rectangle([(540, 0), (1080, 12)], fill=COLOR_CORAL)
 
-    # Silueta de microscopio
-    wm = get_microscope_watermark(size=(1050, 1050), opacity=0.18)
-    if wm:
-        img.paste(wm, (540 - wm.width // 2, 600), wm)
-
-    draw.rectangle([(0, 1906), (540, 1920)], fill=COLOR_VINOTINTO)
-    draw.rectangle([(540, 1906), (1080, 1920)], fill=COLOR_VERDE)
-
+    draw.rectangle([(0, 1908), (540, 1920)], fill=COLOR_CORAL)
+    draw.rectangle([(540, 1908), (1080, 1920)], fill=COLOR_LIMA)
     return img, draw
 
-def dibujar_cabecera_zona_segura(img, draw):
-    """Cabecera institucional ubicada a partir de Y = 195 px."""
-    y_logo = 195
+
+def dibujar_cabecera_minimalista(img, draw):
+    """Logo circular limpio + tipografía minimalista dentro de la zona segura (Y=205..390)."""
+    y_logo = 205
+    logo_size = 118
     if os.path.exists(LOGO_PATH):
         try:
-            logo = Image.open(LOGO_PATH).convert("RGBA")
-            logo = logo.resize((124, 124), Image.Resampling.LANCZOS)
-            mask = Image.new("L", (124, 124), 0)
-            ImageDraw.Draw(mask).ellipse((0, 0, 123, 123), fill=255)
-            logo_circ = Image.new("RGBA", (124, 124), (255, 255, 255, 0))
+            logo = Image.open(LOGO_PATH).convert("RGBA").resize((logo_size, logo_size), Image.Resampling.LANCZOS)
+            mask = Image.new("L", (logo_size, logo_size), 0)
+            ImageDraw.Draw(mask).ellipse((0, 0, logo_size - 1, logo_size - 1), fill=255)
+            logo_circ = Image.new("RGBA", (logo_size, logo_size), (0, 0, 0, 0))
             logo_circ.paste(logo, (0, 0), mask)
-            draw.ellipse([(474, y_logo), (606, y_logo + 132)], fill="#ffffff", outline=COLOR_VINOTINTO, width=3)
-            img.paste(logo_circ, (540 - 62, y_logo + 66 - 62), logo_circ)
+            r = logo_size // 2 + 5
+            draw.ellipse([(540 - r, y_logo), (540 + r, y_logo + r * 2)], fill="#FFFFFF", outline=COLOR_INK, width=3)
+            img.paste(logo_circ, (540 - logo_size // 2, y_logo + r - logo_size // 2), logo_circ)
         except Exception:
             pass
 
-    font_brand = get_font("segoeuib.ttf", 38)
-    font_sub = get_font("segoeuib.ttf", 26)
-    draw.text((540, 340), "DIAGNÓSTICO CITOPATOLÓGICO INLE, C.A.", fill=COLOR_TEXTO_OSCURO, font=font_brand, anchor="mt")
-    draw.text((540, 385), "Dra. Aramís Romero Jurgensen • Médico Anatomopatólogo", fill=COLOR_VINOTINTO, font=font_sub, anchor="mt")
+    draw.text((540, 352), "INLE, C.A.", fill=COLOR_INK, font=get_font(40, bold=True), anchor="mt")
+    draw.text((540, 400), "Diagnóstico Citopatológico · Dra. Aramís Romero", fill=COLOR_MUTED, font=get_font(24, bold=False), anchor="mt")
 
-def dibujar_pie_zona_segura(draw, y_top=1455):
-    """
-    Pie posicionado entre Y = 1455 y Y = 1630 px.
-    Deja 290 px LIBRES al final para que la barra de WhatsApp no tape nada.
-    """
-    draw_rounded_rect(draw, [(50, y_top), (1030, y_top + 175)], radius=24, fill="#ffffff", outline=COLOR_VERDE, width=2.5)
-    font_dir = get_font("segoeuib.ttf", 26)
-    font_tel = get_font("segoeuib.ttf", 36)
-    draw.text((540, y_top + 25), "Av. Bicentenario, Edif. Multicentro Profesional, Piso Mezzanina Local 03", fill=COLOR_TEXTO_OSCURO, font=font_dir, anchor="mt")
-    draw.text((540, y_top + 85), "Tel: (0426) 960.18.58  •  (0291) 317.97.30", fill=COLOR_VINOTINTO, font=font_tel, anchor="mt")
+
+def dibujar_pie_minimalista(draw, y_top=1510):
+    """Pie discreto y aireado por encima de la barra inferior de WhatsApp."""
+    draw.line([(160, y_top), (920, y_top)], fill=COLOR_SUBTLE, width=2)
+    draw.text(
+        (540, y_top + 24),
+        "Av. Bicentenario, Multicentro Profesional, Piso Mzn, Local 03",
+        fill=COLOR_MUTED,
+        font=get_font(23, bold=False),
+        anchor="mt",
+    )
+    draw.text(
+        (540, y_top + 60),
+        "(0426) 960.18.58  ·  (0291) 317.97.30",
+        fill=COLOR_INK,
+        font=get_font(28, bold=True),
+        anchor="mt",
+    )
+
+
+def dibujar_pildora_titulo(draw, y_top, texto, dot_color=COLOR_CORAL):
+    font = get_font(25, bold=True)
+    bbox = draw.textbbox((0, 0), texto, font=font)
+    tw = bbox[2] - bbox[0]
+    pw = tw + 86
+    x0 = 540 - pw // 2
+    x1 = 540 + pw // 2
+    draw.rounded_rectangle([(x0, y_top), (x1, y_top + 52)], radius=26, fill=COLOR_INK)
+    draw.ellipse([(x0 + 22, y_top + 19), (x0 + 36, y_top + 33)], fill=dot_color)
+    draw.text((540 + 10, y_top + 26), texto, fill="#FFFFFF", font=font, anchor="mm")
 
 
 # ==============================================================================
-# ESTADO 1: TASA BCV DEL DÍA (Cero Amontonamiento)
+# ESTADO 1: TASA OFICIAL BCV (SOLO DÓLAR USD, DISEÑO MINIMALISTA)
 # ==============================================================================
-def generar_estado_tasa_bcv(tasas):
-    img, draw = crear_lienzo_base()
-    dibujar_cabecera_zona_segura(img, draw)
+def generar_estado_tasa_bcv(tasa):
+    img, draw = crear_lienzo_minimalista()
+    dibujar_cabecera_minimalista(img, draw)
 
-    # 1. Cinta Vinotinto: BANCO CENTRAL DE VENEZUELA
-    draw_rounded_rect(draw, [(50, 430), (1030, 535)], radius=22, fill=COLOR_VINOTINTO)
-    draw.text((540, 452), "BANCO CENTRAL DE VENEZUELA", fill="#ffffff", font=get_font("segoeuib.ttf", 38), anchor="mt")
-    draw.text((540, 498), "TIPO DE CAMBIO OFICIAL DE REFERENCIA", fill="#fecdd3", font=get_font("segoeuib.ttf", 26), anchor="mt")
+    dibujar_pildora_titulo(draw, 468, "TASA OFICIAL B.C.V.", dot_color=COLOR_LIMA)
 
-    # 2. Fecha Valor
-    draw_rounded_rect(draw, [(50, 550), (1030, 625)], radius=18, fill=COLOR_VERDE_BG, outline=COLOR_VERDE, width=2)
-    draw.text((540, 560), "FECHA VALOR OFICIAL:", fill=COLOR_TEXTO_OSCURO, font=get_font("segoeui.ttf", 20), anchor="mt")
-    draw.text((540, 586), tasas.get("fecha_texto", "").upper(), fill=COLOR_VERDE, font=get_font("segoeuib.ttf", 28), anchor="mt")
+    # Fecha valor oficial
+    draw.text(
+        (540, 545),
+        tasa.get("fecha_texto", ""),
+        fill=COLOR_MUTED,
+        font=get_font(27, bold=False),
+        anchor="mt",
+    )
 
-    # 3. Tarjeta DÓLAR USD (Monto 96px)
-    draw_rounded_rect(draw, [(50, 645), (1030, 885)], radius=26, fill="#ffffff", outline=COLOR_VERDE, width=3.5)
-    draw.ellipse([(85, 685), (215, 815)], fill=COLOR_VERDE)
-    draw.text((150, 750), "$", fill="#ffffff", font=get_font("segoeuib.ttf", 80), anchor="mm")
+    # Tarjeta central única (espaciosa y sin ruido visual)
+    card_top, card_bot = 615, 1070
+    draw.rounded_rectangle(
+        [(80, card_top), (1000, card_bot)],
+        radius=34,
+        fill=COLOR_CARD,
+        outline=COLOR_SUBTLE,
+        width=2,
+    )
+    # Acento bicolor sutil superior dentro de la tarjeta
+    draw.rounded_rectangle([(120, card_top + 22), (535, card_top + 30)], radius=4, fill=COLOR_LIMA)
+    draw.rounded_rectangle([(545, card_top + 22), (960, card_top + 30)], radius=4, fill=COLOR_CORAL)
 
-    draw.text((245, 680), "DÓLAR OFICIAL (USD)", fill=COLOR_TEXTO_OSCURO, font=get_font("segoeuib.ttf", 34))
-    monto_usd_str = formatear_monto_ve(tasas["usd"])
-    draw.text((245, 730), monto_usd_str, fill=COLOR_TEXTO_OSCURO, font=get_font("segoeuib.ttf", 96))
-    pos_bs_x = 245 + get_font("segoeuib.ttf", 96).getbbox(monto_usd_str)[2] + 20
-    draw.text((pos_bs_x, 780), "Bs.", fill=COLOR_VERDE, font=get_font("segoeuib.ttf", 50))
-    draw.text((245, 845), "1 USD = Tasa oficial promedio del BCV", fill=COLOR_GRIS_MEDIO, font=get_font("segoeui.ttf", 24))
+    draw.text(
+        (540, card_top + 82),
+        "DÓLAR OFICIAL (USD)",
+        fill=COLOR_MUTED,
+        font=get_font(28, bold=True),
+        anchor="mt",
+    )
 
-    # 4. Tarjeta EURO EUR (Monto 96px)
-    draw_rounded_rect(draw, [(50, 905), (1030, 1145)], radius=26, fill="#ffffff", outline=COLOR_VINOTINTO, width=3.5)
-    draw.ellipse([(85, 945), (215, 1075)], fill=COLOR_VINOTINTO)
-    draw.text((150, 1010), "€", fill="#ffffff", font=get_font("segoeuib.ttf", 80), anchor="mm")
+    monto_str = formatear_monto_ve(tasa["usd"])
+    font_monto = get_font(126, bold=True)
+    font_bs = get_font(50, bold=True)
+    w_monto = font_monto.getbbox(monto_str)[2] - font_monto.getbbox(monto_str)[0]
+    w_bs = font_bs.getbbox("Bs.")[2] - font_bs.getbbox("Bs.")[0]
+    total_w = w_monto + 20 + w_bs
+    x_start = 540 - total_w // 2
 
-    draw.text((245, 940), "EURO OFICIAL (EUR)", fill=COLOR_TEXTO_OSCURO, font=get_font("segoeuib.ttf", 34))
-    monto_eur_str = formatear_monto_ve(tasas["eur"])
-    draw.text((245, 990), monto_eur_str, fill=COLOR_TEXTO_OSCURO, font=get_font("segoeuib.ttf", 96))
-    pos_eur_bs = 245 + get_font("segoeuib.ttf", 96).getbbox(monto_eur_str)[2] + 20
-    draw.text((pos_eur_bs, 1040), "Bs.", fill=COLOR_VINOTINTO, font=get_font("segoeuib.ttf", 50))
-    draw.text((245, 1105), "1 EUR = Tasa de cambio oficial publicada por el BCV", fill=COLOR_GRIS_MEDIO, font=get_font("segoeui.ttf", 24))
+    draw.text((x_start, card_top + 158), monto_str, fill=COLOR_INK, font=font_monto)
+    draw.text((x_start + w_monto + 20, card_top + 228), "Bs.", fill=COLOR_CORAL, font=font_bs)
 
-    # 5. Métodos de Pago a Tasa BCV (Espaciado amplio)
-    draw_rounded_rect(draw, [(50, 1165), (1030, 1435)], radius=24, fill=COLOR_VERDE_BG, outline=COLOR_VERDE, width=2.5)
-    draw.text((540, 1188), "MÉTODOS DE PAGO A TASA BCV", fill=COLOR_VERDE, font=get_font("segoeuib.ttf", 34), anchor="mt")
-    
-    txt_items = [
-        ("• Pago Móvil y Transferencias Bancarias", COLOR_TEXTO_OSCURO),
-        ("• Punto de Venta con Tarjeta de Débito en Sede", COLOR_TEXTO_OSCURO),
-        ("• Efectivo Divisas ($ / €) o Bolívares en Efectivo", COLOR_VINOTINTO)
+    draw.line([(200, card_top + 345), (880, card_top + 345)], fill=COLOR_SUBTLE, width=2)
+    draw.text(
+        (540, card_top + 378),
+        "1 USD = Tasa de cambio oficial promedio · BCV",
+        fill=COLOR_MUTED,
+        font=get_font(25, bold=False),
+        anchor="mt",
+    )
+
+    # Bloque minimalista de métodos de pago alineado limpiamente en columna centrada
+    draw.text(
+        (540, 1145),
+        "PAGOS A TASA OFICIAL DEL DÍA",
+        fill=COLOR_INK,
+        font=get_font(26, bold=True),
+        anchor="mt",
+    )
+    metodos = [
+        ("Pago Móvil y Transferencias Bancarias", COLOR_LIMA),
+        ("Punto de Venta con Tarjeta de Débito", COLOR_CORAL),
+        ("Efectivo en Divisas ($) o Bolívares", COLOR_LIMA),
     ]
-    y_p = 1242
-    for item, col in txt_items:
-        draw.text((95, y_p), item, fill=col, font=get_font("segoeuib.ttf", 30))
-        y_p += 48
-    draw.text((540, 1395), "Facturación exacta a la tasa oficial del día", fill=COLOR_GRIS_MEDIO, font=get_font("segoeui.ttf", 24), anchor="mt")
+    font_met = get_font(28, bold=False)
+    max_w = max(draw.textbbox((0, 0), m[0], font=font_met)[2] for m in metodos)
+    tx = 540 - max_w // 2 + 16
+    y_m = 1212
+    for label, dot_c in metodos:
+        draw.ellipse([(tx - 34, y_m + 10), (tx - 18, y_m + 26)], fill=dot_c)
+        draw.text((tx, y_m), label, fill=COLOR_INK, font=font_met)
+        y_m += 54
 
-    dibujar_pie_zona_segura(draw, y_top=1455)
+    dibujar_pie_minimalista(draw, y_top=1490)
 
     out_path = os.path.join(OUTPUT_DIR, "01_TASA_BCV_HOY.png")
     img.save(out_path, "PNG", quality=95)
@@ -315,47 +370,42 @@ def generar_estado_tasa_bcv(tasas):
 
 
 # ==============================================================================
-# ESTADO 2: SEDE OFICIAL Y UBICACIÓN (2 Bloques Amplios y Espaciosos)
+# ESTADO 2: UBICACIÓN Y HORARIO CORRIDO (MINIMALISTA, CIERRE 5:00 PM)
 # ==============================================================================
 def generar_estado_sede_recepcion():
-    img, draw = crear_lienzo_base()
-    dibujar_cabecera_zona_segura(img, draw)
+    img, draw = crear_lienzo_minimalista()
+    dibujar_cabecera_minimalista(img, draw)
 
-    # Banner Título Verde
-    draw_rounded_rect(draw, [(50, 430), (1030, 535)], radius=22, fill=COLOR_VERDE)
-    draw.text((540, 452), "SEDE CENTRAL Y RECEPCIÓN OFICIAL", fill="#ffffff", font=get_font("segoeuib.ttf", 38), anchor="mt")
-    draw.text((540, 498), "Recepción de Muestras y Entrega de Informes", fill="#d1fae5", font=get_font("segoeuib.ttf", 26), anchor="mt")
+    dibujar_pildora_titulo(draw, 468, "SEDE Y HORARIO OFICIAL", dot_color=COLOR_CORAL)
 
-    # Tarjeta 1: DIRECCIÓN Y PUNTOS DE REFERENCIA (Unificada y Espaciosa)
-    draw_rounded_rect(draw, [(50, 555), (1030, 1005)], radius=26, fill="#ffffff", outline=COLOR_VERDE, width=2.5)
-    draw.text((95, 580), "DIRECCIÓN Y PUNTOS DE REFERENCIA", fill=COLOR_VERDE, font=get_font("segoeuib.ttf", 34))
-    draw.text((95, 630), "Av. Bicentenario, Edif. Multicentro Profesional Bicentenario", fill=COLOR_TEXTO_OSCURO, font=get_font("segoeuib.ttf", 30))
-    
-    # Destacado Piso Mezzanina en Vinotinto
-    draw_rounded_rect(draw, [(95, 678), (985, 765)], radius=18, fill=COLOR_VINOTINTO_BG, outline=COLOR_VINOTINTO, width=2.5)
-    draw.text((540, 698), "PISO MEZZANINA (MZN), LOCAL 03", fill=COLOR_VINOTINTO, font=get_font("segoeuib.ttf", 40), anchor="mt")
-    
-    draw.text((95, 785), "• Justo al subir la escalera principal de acceso", fill=COLOR_TEXTO_OSCURO, font=get_font("segoeuib.ttf", 30))
-    
-    # Línea divisoria suave
-    draw.line([(95, 835), (985, 835)], fill="#e2e8f0", width=2)
+    # Tarjeta 1: Dirección limpia
+    draw.rounded_rectangle([(80, 560), (1000, 1020)], radius=32, fill=COLOR_CARD, outline=COLOR_SUBTLE, width=2)
+    draw.rounded_rectangle([(120, 582), (240, 590)], radius=4, fill=COLOR_LIMA)
 
-    draw.text((95, 855), "• Cerca del Hospital Manuel Núñez Tovar", fill=COLOR_TEXTO_OSCURO, font=get_font("segoeuib.ttf", 32))
-    draw.text((95, 910), "• Al lado de Comercial COBY y Agencia MRW", fill=COLOR_VINOTINTO, font=get_font("segoeuib.ttf", 32))
-    draw.text((95, 960), "Zona céntrica de fácil acceso con estacionamiento", fill=COLOR_GRIS_MEDIO, font=get_font("segoeui.ttf", 25))
+    draw.text((120, 618), "UBICACIÓN", fill=COLOR_MUTED, font=get_font(24, bold=True))
+    draw.text((120, 658), "Av. Bicentenario · Multicentro Profesional", fill=COLOR_INK, font=get_font(33, bold=True))
 
-    # Tarjeta 2: HORARIO DE ATENCIÓN CORRIDO (Amplia y sin apretar)
-    draw_rounded_rect(draw, [(50, 1030), (1030, 1430)], radius=26, fill=COLOR_VERDE_BG, outline=COLOR_VERDE, width=2.5)
-    draw.text((95, 1055), "HORARIOS DE ATENCIÓN (JORNADA CORRIDA)", fill=COLOR_VERDE, font=get_font("segoeuib.ttf", 34))
-    draw.text((95, 1115), "• Lunes a Viernes:  8:30 AM a 5:00 PM", fill=COLOR_TEXTO_OSCURO, font=get_font("segoeuib.ttf", 36))
-    draw.text((125, 1165), "(Abierto al mediodía para recepción de muestras)", fill=COLOR_VINOTINTO, font=get_font("segoeuib.ttf", 28))
-    draw.text((95, 1220), "• Sábados:  9:00 AM a 1:00 PM  (Domingos: Cerrado)", fill=COLOR_TEXTO_OSCURO, font=get_font("segoeuib.ttf", 32))
-    
-    # Mensaje de Cierre
-    draw_rounded_rect(draw, [(95, 1290), (985, 1375)], radius=16, fill="#ffffff", outline=COLOR_VINOTINTO, width=2)
-    draw.text((540, 1315), "¡Gracias por preferirnos! Criterio de especialista.", fill=COLOR_VINOTINTO, font=get_font("segoeuib.ttf", 30), anchor="mt")
+    # Destacado coral limpio
+    draw.rounded_rectangle([(120, 725), (960, 808)], radius=18, fill=COLOR_CORAL)
+    draw.text((540, 767), "PISO MEZZANINA (MZN) · LOCAL 03", fill="#FFFFFF", font=get_font(34, bold=True), anchor="mm")
 
-    dibujar_pie_zona_segura(draw, y_top=1455)
+    draw.text((120, 845), "· Frente a la escalera principal de acceso", fill=COLOR_INK, font=get_font(27, bold=False))
+    draw.text((120, 895), "· Cerca del Hosp. Núñez Tovar · Al lado de COBY y MRW", fill=COLOR_MUTED, font=get_font(26, bold=False))
+    draw.text((120, 945), "Sector Centro · Maturín, Estado Monagas", fill=COLOR_MUTED, font=get_font(25, bold=False))
+
+    # Tarjeta 2: Horario limpio
+    draw.rounded_rectangle([(80, 1065), (1000, 1425)], radius=32, fill=COLOR_CARD, outline=COLOR_SUBTLE, width=2)
+    draw.rounded_rectangle([(120, 1087), (240, 1095)], radius=4, fill=COLOR_CORAL)
+
+    draw.text((120, 1122), "HORARIO CORRIDO", fill=COLOR_MUTED, font=get_font(24, bold=True))
+    draw.text((120, 1172), "Lunes a Viernes", fill=COLOR_MUTED, font=get_font(27, bold=False))
+    draw.text((120, 1210), "8:30 AM – 5:00 PM", fill=COLOR_INK, font=get_font(44, bold=True))
+    draw.text((120, 1268), "Abierto al mediodía para muestras e informes", fill=COLOR_LIMA_DARK, font=get_font(25, bold=True))
+
+    draw.line([(120, 1320), (960, 1320)], fill=COLOR_SUBTLE, width=2)
+    draw.text((120, 1348), "Sábados: 9:00 AM – 1:00 PM  ·  Domingos cerrado", fill=COLOR_INK, font=get_font(27, bold=False))
+
+    dibujar_pie_minimalista(draw, y_top=1490)
 
     out_path = os.path.join(OUTPUT_DIR, "02_SEDE_Y_RECEPCION_OFICIAL.png")
     img.save(out_path, "PNG", quality=95)
@@ -364,49 +414,55 @@ def generar_estado_sede_recepcion():
 
 
 # ==============================================================================
-# ESTADO 3: SERVICIOS CON LOS 6 "PROCESAMIENTOS DE:" EN LETRAS EXTRA GRANDES
+# ESTADO 3: PROCESAMIENTOS Y SERVICIOS (MINIMALISTA Y ESPACIOSO)
 # ==============================================================================
 def generar_estado_servicios():
-    img, draw = crear_lienzo_base()
-    dibujar_cabecera_zona_segura(img, draw)
+    img, draw = crear_lienzo_minimalista()
+    dibujar_cabecera_minimalista(img, draw)
 
-    # Banner Título Vinotinto
-    draw_rounded_rect(draw, [(50, 425), (1030, 530)], radius=22, fill=COLOR_VINOTINTO)
-    draw.text((540, 448), "ESTUDIOS CITOPATOLÓGICOS", fill="#ffffff", font=get_font("segoeuib.ttf", 40), anchor="mt")
-    draw.text((540, 495), "Evaluación con Estricto Criterio Anatomopatológico", fill="#fecdd3", font=get_font("segoeuib.ttf", 26), anchor="mt")
+    dibujar_pildora_titulo(draw, 468, "SERVICIOS ESPECIALIZADOS", dot_color=COLOR_LIMA)
 
-    # Tarjeta Principal: LOS 6 "PROCESAMIENTOS DE:" EN LETRAS GIGANTES Y HOLGADAS
-    # Y: 555 a 1260 (Altura 705px, con más de 95px de altura por línea y cero amontonamiento)
-    draw_rounded_rect(draw, [(50, 555), (1030, 1260)], radius=26, fill="#ffffff", outline=COLOR_VERDE, width=2.5)
-    
-    # Encabezado "Procesamientos de:"
-    draw.text((100, 580), "Procesamientos de:", fill=COLOR_VERDE, font=get_font("segoeuib.ttf", 42))
-    draw.line([(100, 635), (980, 635)], fill="#e2e8f0", width=2)
+    draw.rounded_rectangle([(80, 560), (1000, 1315)], radius=32, fill=COLOR_CARD, outline=COLOR_SUBTLE, width=2)
+    draw.rounded_rectangle([(120, 582), (535, 590)], radius=4, fill=COLOR_LIMA)
+    draw.rounded_rectangle([(545, 582), (960, 590)], radius=4, fill=COLOR_CORAL)
 
-    # Los 6 ítems exactos del cartel en LETRAS EXTRA GRANDES (48px BOLD)
-    lista_procesamientos = [
-        ("• Citomorfológico", COLOR_TEXTO_OSCURO),
-        ("• Bloque celulares", COLOR_VINOTINTO),
-        ("• Tipificación de VPH", COLOR_TEXTO_OSCURO),
-        ("• Inmunohistoquímica", COLOR_VINOTINTO),
-        ("• Citologías", COLOR_TEXTO_OSCURO),
-        ("• Biopsias", COLOR_VINOTINTO)
+    draw.text((125, 622), "Procesamientos de:", fill=COLOR_MUTED, font=get_font(30, bold=True))
+
+    servicios = [
+        ("Citomorfológico", COLOR_LIMA),
+        ("Bloques celulares", COLOR_CORAL),
+        ("Tipificación de VPH", COLOR_LIMA),
+        ("Inmunohistoquímica", COLOR_CORAL),
+        ("Citologías", COLOR_LIMA),
+        ("Biopsias", COLOR_CORAL),
     ]
 
-    font_item = get_font("segoeuib.ttf", 48)
-    y_item = 665
-    for item_texto, color_item in lista_procesamientos:
-        # Fila sutil tipo listado clínico limpio
-        draw.text((110, y_item), item_texto, fill=color_item, font=font_item)
-        y_item += 95
+    font_item = get_font(45, bold=True)
+    y_item = 695
+    for idx, (nombre, dot_col) in enumerate(servicios):
+        draw.ellipse([(130, y_item + 18), (150, y_item + 38)], fill=dot_col)
+        draw.text((178, y_item), nombre, fill=COLOR_INK, font=font_item)
+        if idx < len(servicios) - 1:
+            draw.line([(130, y_item + 76), (950, y_item + 76)], fill="#F4F4F5", width=2)
+        y_item += 96
 
-    # Banner "ESTAMOS A SU SERVICIO" (Holgado, Y: 1285 a 1445 px)
-    draw_rounded_rect(draw, [(50, 1285), (1030, 1445)], radius=24, fill=COLOR_VERDE_BG, outline=COLOR_VERDE, width=3)
-    draw.text((540, 1310), "ESTAMOS A SU SERVICIO", fill=COLOR_VERDE, font=get_font("segoeuib.ttf", 42), anchor="mt")
-    draw.text((540, 1375), "Más de 48.400 Casos Evaluados • 20+ Años de Experiencia", fill=COLOR_VINOTINTO, font=get_font("segoeuib.ttf", 28), anchor="mt")
+    # Línea de trayectoria sin caja pesada
+    draw.text(
+        (540, 1365),
+        "ESTAMOS A SU SERVICIO",
+        fill=COLOR_INK,
+        font=get_font(34, bold=True),
+        anchor="mt",
+    )
+    draw.text(
+        (540, 1416),
+        "Más de 48.400 casos evaluados  ·  Criterio de especialista",
+        fill=COLOR_CORAL_DARK,
+        font=get_font(25, bold=True),
+        anchor="mt",
+    )
 
-    # Pie institucional (termina en Y = 1630 px, dejando 290px libres al final)
-    dibujar_pie_zona_segura(draw, y_top=1470)
+    dibujar_pie_minimalista(draw, y_top=1490)
 
     out_path = os.path.join(OUTPUT_DIR, "03_SERVICIOS_ESPECIALIZADOS.png")
     img.save(out_path, "PNG", quality=95)
@@ -416,21 +472,22 @@ def generar_estado_servicios():
 
 def generar_todos_los_estados():
     print("=" * 65)
-    print(" GENERANDO ESTADOS OFICIALES PERFECCIONADOS (1080 x 1920)")
+    print(" GENERANDO ESTADOS MINIMALISTAS INLE (1080 x 1920)")
     print(" Diagnóstico Citopatológico INLE, C.A.")
     print("=" * 65)
 
-    tasas = obtener_tasas_bcv()
+    tasa = obtener_tasa_bcv()
     rutas = [
-        generar_estado_tasa_bcv(tasas),
+        generar_estado_tasa_bcv(tasa),
         generar_estado_sede_recepcion(),
-        generar_estado_servicios()
+        generar_estado_servicios(),
     ]
 
     print("\n[ÉXITO] Se generaron los 3 estados oficiales:")
     for r in rutas:
         print(f" -> {r}")
     return rutas
+
 
 if __name__ == "__main__":
     generar_todos_los_estados()

@@ -140,10 +140,13 @@ function addWaLog(event, detail) {
 
 // Captions para los 3 estados oficiales de WhatsApp
 const CAPTIONS = {
-    "01_TASA_BCV_HOY.png": "Tasa Oficial B.C.V. de hoy. Aceptamos transferencias y Pago Móvil. Diagnóstico Citopatológico INLE, C.A.",
-    "02_SEDE_Y_RECEPCION_OFICIAL.png": "Estamos ubicados en Av. Bicentenario, Edif. Multicentro Profesional Bicentenario, Piso Mezzanina Local 03 (frente a la escalera), cerca del Hospital Manuel Núñez Tovar, al lado de COBY y MRW.",
-    "03_SERVICIOS_ESPECIALIZADOS.png": "Estamos a su servicio. Citologías, Biopsias, PAAF, Tipificación VPH e Inmunohistoquímica con criterio de especialista. Tel: (0426) 960.18.58."
+    "01_TASA_BCV_HOY.png": "Tasa Oficial B.C.V. del día. Aceptamos Pago Móvil, Transferencias, Punto de Venta y Efectivo. Diagnóstico Citopatológico INLE, C.A.",
+    "02_SEDE_Y_RECEPCION_OFICIAL.png": "Sede INLE: Av. Bicentenario, Edif. Multicentro Profesional, Piso Mezzanina Local 03. Horario corrido Lun a Vie 8:30 AM – 5:00 PM | Sáb 9:00 AM – 1:00 PM.",
+    "03_SERVICIOS_ESPECIALIZADOS.png": "Estamos a su servicio: Citomorfológico, Bloques celulares, Tipificación VPH, Inmunohistoquímica, Citologías y Biopsias. Tel: (0426) 960.18.58."
 };
+
+const DEFAULT_ESTADOS_RECIPIENTS = (process.env.ESTADOS_DESTINATARIOS || '04249175106').trim();
+const SEND_ESTADOS_TO_SELF = (process.env.ESTADOS_ENVIAR_SELF || 'true').trim().toLowerCase() !== 'false';
 
 // ==============================================================================
 // GESTOR DE CONTACTOS (Requerido para publicar estados en WhatsApp multi-dispositivo)
@@ -770,38 +773,59 @@ async function conectarWhatsApp() {
     });
 }
 
-/**
- * Publica los 3 estados oficiales en WhatsApp Status.
- */
-async function publicarEstadosHoy() {
-    if (connectionStatus !== 'conectado' || !sock) {
-        console.log('[Alerta] No se pueden publicar estados: WhatsApp no está conectado.');
-        return { ok: false, error: "WhatsApp no está vinculado. Escanee el código QR primero." };
-    }
-
-    console.log('\n[PUBLICANDO ESTADOS DE HOY EN WHATSAPP STATUS]...');
-    const estadosDir = path.join(__dirname, 'estados_hoy');
-
-    // 1. Ejecutar el generador de estados en Python para actualizar la tasa BCV
-    const genRes = await new Promise((resolve) => {
-        execFile('python3', ['generador_estados.py'], { cwd: __dirname }, (error, stdout, stderr) => {
+function generarImagenesEstados() {
+    return new Promise((resolve) => {
+        execFile('python3', ['generador_estados.py'], { cwd: __dirname, timeout: 45000 }, (error, stdout, stderr) => {
             if (error) {
                 console.error('[Error generando estados]:', error.message || error);
                 if (stderr) console.error('[Detalle stderr]:', stderr);
                 resolve({ ok: false, error: error.message });
             } else {
-                console.log(stdout.trim());
+                console.log((stdout || '').trim());
                 resolve({ ok: true });
             }
         });
     });
+}
 
+function leerCaptionEstado(archivo) {
+    if (archivo === '01_TASA_BCV_HOY.png') {
+        try {
+            const tasaPath = path.join(__dirname, 'ultima_tasa_bcv.json');
+            if (fs.existsSync(tasaPath)) {
+                const t = JSON.parse(fs.readFileSync(tasaPath, 'utf8'));
+                if (t && t.usd) {
+                    const usdFmt = Number(t.usd).toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+                    const fv = t.fecha_texto ? ` · ${t.fecha_texto}` : '';
+                    return `Tasa Oficial B.C.V.: ${usdFmt} Bs./USD${fv}. Aceptamos Pago Móvil, Transferencias, Punto de Venta y Efectivo. Diagnóstico Citopatológico INLE, C.A.`;
+                }
+            }
+        } catch (e) {}
+    }
+    return CAPTIONS[archivo] || 'Diagnóstico Citopatológico INLE, C.A.';
+}
+
+/**
+ * Genera los 3 estados del día y los envía por chat directo al número propio ("Tú")
+ * y a los destinatarios configurados (por defecto 04249175106) para reenviar a Mi Estado.
+ */
+async function publicarEstadosHoy(origen = 'manual') {
+    if (connectionStatus !== 'conectado' || !sock) {
+        console.log('[Alerta] No se pueden enviar estados: WhatsApp no está conectado.');
+        addWaLog('estados_rejected_offline', { origin: origen, status: connectionStatus });
+        return { ok: false, error: "WhatsApp no está vinculado. Escanee el código QR primero." };
+    }
+
+    console.log(`\n[ENVIANDO ESTADOS DE HOY POR CHAT (${origen})]...`);
+    const estadosDir = path.join(__dirname, 'estados_hoy');
+
+    const genRes = await generarImagenesEstados();
     if (!genRes.ok) {
+        addWaLog('estados_gen_error', { origin: origen, error: genRes.error });
         return { ok: false, error: "Error al generar las imágenes de estados. Revise los registros del servidor." };
     }
 
     if (!fs.existsSync(estadosDir)) {
-        console.log('[Error] No existe la carpeta estados_hoy.');
         return { ok: false, error: "No existe la carpeta con las imágenes de estados." };
     }
 
@@ -810,47 +834,103 @@ async function publicarEstadosHoy() {
         return { ok: false, error: "No se encontraron imágenes en la carpeta de estados." };
     }
 
-    // Preparar lista de destinatarios (en Baileys v7 multi-device se requiere statusJidList con JIDs @s.whatsapp.net)
+    // Construir lista de destinatarios únicos: chat propio + números en ESTADOS_DESTINATARIOS
+    const targetMap = new Map();
     const myJid = sock.user?.id ? normalizeAnyJid(sock.user.id) : null;
-    const recipients = Array.from(knownContacts).filter(j => typeof j === 'string' && j.endsWith('@s.whatsapp.net'));
-    if (myJid && myJid.endsWith('@s.whatsapp.net') && !recipients.includes(myJid)) {
-        recipients.push(myJid);
+    const myPhone = myJid ? myJid.split('@')[0].replace(/\D/g, '') : '';
+    if (SEND_ESTADOS_TO_SELF && myJid && myJid.endsWith('@s.whatsapp.net')) {
+        targetMap.set(myPhone || myJid, {
+            jid: myJid,
+            phone: myPhone,
+            label: 'Chat propio ("Tú")',
+            isSelf: true,
+        });
     }
-    if (recipients.length === 0) {
-        return { ok: false, error: "No hay destinatarios válidos (@s.whatsapp.net) para publicar estados." };
-    }
-    const sendOptions = { statusJidList: recipients };
 
-    let subidos = 0;
-    let lastError = null;
-    for (const archivo of archivos) {
-        const rutaImg = path.join(estadosDir, archivo);
-        const caption = CAPTIONS[archivo] || "Diagnóstico Citopatológico INLE, C.A.";
-        console.log(` -> Subiendo estado: ${archivo}... (Audiencia: ${recipients.length} contactos)`);
-
-        try {
-            const buffer = fs.readFileSync(rutaImg);
-            await sock.sendMessage('status@broadcast', {
-                image: buffer,
-                caption: caption
-            }, sendOptions);
-            subidos++;
-            console.log(`    [OK] Estado '${archivo}' publicado exitosamente.`);
-            await new Promise(r => setTimeout(r, 2000));
-        } catch (e) {
-            lastError = e?.message || String(e);
-            console.error(`    [Error subiendo ${archivo}]:`, lastError);
+    const extraTels = DEFAULT_ESTADOS_RECIPIENTS.split(',').map(s => s.trim()).filter(Boolean);
+    for (const tel of extraTels) {
+        const normPhone = normalizarNumeroVE(tel);
+        if (!normPhone || normPhone.length < 10) continue;
+        if (targetMap.has(normPhone)) continue;
+        const resolved = await resolverJidWhatsApp(normPhone);
+        if (resolved.exists && resolved.jid) {
+            targetMap.set(normPhone, {
+                jid: resolved.jid,
+                phone: normPhone,
+                label: `+${normPhone}`,
+                isSelf: false,
+            });
+        } else {
+            addWaLog('estados_target_not_on_wa', { origin: origen, phone: maskPhone(normPhone) });
         }
     }
 
-    console.log(`[FIN] Proceso completado. Subidos ${subidos}/${archivos.length} estados.\n`);
-    return { ok: subidos > 0, subidos, total: archivos.length, error: subidos === 0 ? (lastError || "No se pudo subir ningún estado.") : undefined };
+    const targets = Array.from(targetMap.values());
+    if (targets.length === 0) {
+        addWaLog('estados_no_targets', { origin: origen });
+        return { ok: false, error: "No hay destinatarios válidos configurados para recibir los estados." };
+    }
+
+    let enviosOk = 0;
+    let chatsExitosos = 0;
+    let lastError = null;
+    const detalleChats = [];
+
+    for (const target of targets) {
+        let enviadosEnChat = 0;
+        for (const archivo of archivos) {
+            const rutaImg = path.join(estadosDir, archivo);
+            const caption = leerCaptionEstado(archivo);
+            try {
+                const buffer = fs.readFileSync(rutaImg);
+                const sentImg = await sock.sendMessage(target.jid, {
+                    image: buffer,
+                    caption: caption,
+                });
+                storeSentMessage(sentImg);
+                enviosOk++;
+                enviadosEnChat++;
+                addWaLog('estados_chat_ok', {
+                    origin: origen,
+                    target: maskPhone(target.phone),
+                    isSelf: target.isSelf,
+                    fileName: archivo,
+                    msgId: sentImg?.key?.id || '',
+                });
+                await new Promise(r => setTimeout(r, 1200));
+            } catch (e) {
+                lastError = e?.message || String(e);
+                console.error(`    [Error enviando ${archivo} a ${target.label}]:`, lastError);
+                addWaLog('estados_chat_error', {
+                    origin: origen,
+                    target: maskPhone(target.phone),
+                    fileName: archivo,
+                    error: lastError,
+                });
+            }
+        }
+        if (enviadosEnChat > 0) {
+            chatsExitosos++;
+        }
+        detalleChats.push(`${target.label}: ${enviadosEnChat}/${archivos.length}`);
+    }
+
+    console.log(`[FIN ESTADOS (${origen})] Chats ${chatsExitosos}/${targets.length} | Imágenes enviadas: ${enviosOk}\n`);
+    return {
+        ok: enviosOk > 0,
+        subidos: enviosOk,
+        chatsExitosos,
+        totalChats: targets.length,
+        totalImagenes: archivos.length,
+        detalle: detalleChats.join(' · '),
+        error: enviosOk === 0 ? (lastError || "No se pudo enviar ningún estado.") : undefined,
+    };
 }
 
-// Programador Cron: Todos los días a las 00:00 (Medianoche hora Venezuela)
-cron.schedule('0 0 * * *', () => {
-    console.log('\n[00:00 DETECTADO] Iniciando ciclo automático diario de estados...');
-    publicarEstadosHoy();
+// Programador Cron: Todos los días a las 5:00 PM (17:00 hora oficial Venezuela)
+cron.schedule('0 17 * * *', () => {
+    console.log('\n[17:00 VE DETECTADO] Enviando estados diarios al chat propio y 04249175106...');
+    publicarEstadosHoy('cron_5pm');
 }, {
     timezone: "America/Caracas"
 });
@@ -894,12 +974,18 @@ app.get(['/', '/whatsapp'], async (req, res) => {
                 <div class="mt-4 inline-block bg-white px-4 py-2 rounded-full border border-emerald-300 text-xs font-bold text-emerald-800">
                     Número en línea: +${connectedPhone}
                 </div>
+                <p class="text-[11px] text-emerald-800/80 mt-3 font-medium">
+                    Envío automático diario a las <strong>5:00 PM (VE)</strong> al chat propio ("Tú") y al <strong>0424-9175106</strong> para reenviar a Mi Estado.
+                </p>
             </div>
-            <div class="mt-6 flex flex-col sm:flex-row items-center justify-center gap-3">
-                <button onclick="publicarEstadosAhora()" class="w-full sm:w-auto px-6 py-3 bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white font-bold text-sm rounded-xl shadow-lg transition-all flex items-center justify-center gap-2">
-                    📲 Publicar los 3 Estados en WhatsApp Ahora
+            <div class="mt-6 flex flex-col sm:flex-row flex-wrap items-center justify-center gap-3">
+                <button onclick="publicarEstadosAhora()" class="w-full sm:w-auto px-5 py-3 bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white font-bold text-sm rounded-xl shadow-lg transition-all flex items-center justify-center gap-2">
+                    📲 Enviar 3 Estados al Chat Propio y 04249175106
                 </button>
-                <button onclick="cerrarBotAhora()" class="w-full sm:w-auto px-6 py-3 bg-rose-600 hover:bg-rose-500 active:scale-95 text-white font-bold text-sm rounded-xl shadow-lg transition-all flex items-center justify-center gap-2">
+                <a href="/whatsapp/api/descargar-estados" download="INLE_Estados_Hoy.zip" class="w-full sm:w-auto px-5 py-3 bg-sky-600 hover:bg-sky-500 active:scale-95 text-white font-bold text-sm rounded-xl shadow-lg transition-all flex items-center justify-center gap-2">
+                    ⬇️ Descargar 3 Imágenes (.zip)
+                </a>
+                <button onclick="cerrarBotAhora()" class="w-full sm:w-auto px-5 py-3 bg-rose-600 hover:bg-rose-500 active:scale-95 text-white font-bold text-sm rounded-xl shadow-lg transition-all flex items-center justify-center gap-2">
                     🔴 Cerrar Bot / Desconectar
                 </button>
             </div>
@@ -967,7 +1053,7 @@ app.get(['/', '/whatsapp'], async (req, res) => {
 
             async function publicarEstadosAhora() {
                 const msg = document.getElementById('status-msg');
-                msg.innerText = '⏳ Consultando tasa BCV y subiendo los 3 estados a WhatsApp...';
+                msg.innerText = '⏳ Generando tasa BCV y enviando los 3 estados al chat propio y 04249175106...';
                 msg.className = 'text-xs text-emerald-300 mt-3 font-semibold animate-pulse';
                 try {
                     const res = await fetchWithAuth('/api/publicar-estados', { method: 'POST' });
@@ -976,7 +1062,7 @@ app.get(['/', '/whatsapp'], async (req, res) => {
                         msg.innerText = '✅ ' + data.mensaje;
                         msg.className = 'text-xs text-emerald-400 mt-3 font-semibold';
                     } else {
-                        msg.innerText = '⚠️ ' + (data.mensaje || 'No se pudieron publicar.');
+                        msg.innerText = '⚠️ ' + (data.mensaje || 'No se pudieron enviar.');
                         msg.className = 'text-xs text-amber-400 mt-3 font-semibold';
                     }
                 } catch(e) {
@@ -1015,17 +1101,55 @@ app.get(['/', '/whatsapp'], async (req, res) => {
     res.send(html);
 });
 
-// Endpoint para publicar estados
+// Endpoint para generar y enviar estados al chat propio y destinatarios configurados
 app.post(['/api/publicar-estados', '/whatsapp/api/publicar-estados'], requireApiAuth, async (req, res) => {
     try {
-        const resultado = await publicarEstadosHoy();
+        const resultado = await publicarEstadosHoy('manual');
         if (resultado.ok) {
-            res.json({ ok: true, mensaje: `¡Los ${resultado.subidos} estados se publicaron exitosamente en WhatsApp!` });
+            res.json({
+                ok: true,
+                ...resultado,
+                mensaje: `¡Estados enviados a ${resultado.chatsExitosos}/${resultado.totalChats} chats (${resultado.detalle})! Ya pueden reenviarlos a Mi Estado.`,
+            });
         } else {
-            res.json({ ok: false, mensaje: resultado.error || "No se pudieron publicar los estados." });
+            res.json({ ok: false, mensaje: resultado.error || "No se pudieron enviar los estados." });
         }
     } catch (e) {
         res.status(500).json({ ok: false, mensaje: e.toString() });
+    }
+});
+
+// Endpoint para descargar los 3 estados minimalistas actualizados en un ZIP
+app.get(['/api/descargar-estados', '/whatsapp/api/descargar-estados'], requireApiAuth, async (req, res) => {
+    const os = require('os');
+    const tmpZip = path.join(os.tmpdir(), `INLE_Estados_${Date.now()}.zip`);
+    try {
+        const genRes = await generarImagenesEstados();
+        if (!genRes.ok) {
+            return res.status(500).json({ ok: false, error: 'Error generando imágenes de estados.' });
+        }
+        await new Promise((resolve, reject) => {
+            const pyCode = [
+                'import os, sys, zipfile',
+                'd = os.path.join(os.getcwd(), "estados_hoy")',
+                'zp = sys.argv[1]',
+                'with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as zf:',
+                '    [zf.write(os.path.join(d, fn), fn) for fn in sorted(os.listdir(d)) if fn.endswith(".png")]',
+            ].join('\n');
+            execFile('python3', ['-c', pyCode, tmpZip], { cwd: __dirname, timeout: 20000 }, (err) => {
+                if (err) reject(err);
+                else resolve();
+            });
+        });
+        const zipBuf = fs.readFileSync(tmpZip);
+        try { fs.unlinkSync(tmpZip); } catch (e) {}
+        res.setHeader('Content-Type', 'application/zip');
+        res.setHeader('Content-Disposition', 'attachment; filename="INLE_Estados_Hoy.zip"');
+        res.setHeader('Content-Length', String(zipBuf.length));
+        res.send(zipBuf);
+    } catch (e) {
+        try { if (fs.existsSync(tmpZip)) fs.unlinkSync(tmpZip); } catch (err2) {}
+        res.status(500).json({ ok: false, error: e.message });
     }
 });
 
