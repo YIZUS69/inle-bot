@@ -87,16 +87,22 @@ def formatear_monto_ve(monto):
     decimal = parts[1]
     return f"{entero},{decimal}"
 
-def get_microscope_watermark(size=(1050, 1050), opacity=0.18):
-    """Marca de agua del microscopio bien visible con opacidad estética del 18%."""
+def get_microscope_watermark(size=(1050, 1050), opacity=0.14):
+    """Marca de agua del microscopio extrayendo trazos oscuros (compatible con fondo opaco o transparente)."""
     if not os.path.exists(LOGO_PATH):
         return None
     try:
         logo = Image.open(LOGO_PATH).convert("RGBA")
-        alpha = logo.split()[3]
-        tinted = Image.new("RGBA", logo.size, (27, 107, 62, int(255 * opacity)))
-        watermark = Image.composite(tinted, Image.new("RGBA", logo.size, (0, 0, 0, 0)), alpha)
-        return watermark.resize(size, Image.Resampling.LANCZOS)
+        # Extraer solo píxeles oscuros (silueta del microscopio/óvalo) y ignorar fondos claros/bicolor
+        r, g, b, orig_a = logo.split()
+        gray = logo.convert("L")
+        ink_mask = gray.point(lambda v: 255 if v < 95 else 0)
+        # Combinar con el canal alfa original por si el logo tuviera transparencia
+        ink_alpha = Image.composite(ink_mask, Image.new("L", logo.size, 0), orig_a)
+        scaled_alpha = ink_alpha.point(lambda v: int(v * opacity))
+        tinted = Image.new("RGBA", logo.size, (27, 107, 62, 255))
+        tinted.putalpha(scaled_alpha)
+        return tinted.resize(size, Image.Resampling.LANCZOS)
     except Exception:
         return None
 
@@ -217,9 +223,13 @@ def dibujar_cabecera_zona_segura(img, draw):
     if os.path.exists(LOGO_PATH):
         try:
             logo = Image.open(LOGO_PATH).convert("RGBA")
-            logo.thumbnail((120, 120), Image.Resampling.LANCZOS)
-            draw.ellipse([(475, y_logo), (605, y_logo + 130)], fill="#ffffff", outline=COLOR_VINOTINTO, width=3)
-            img.paste(logo, (540 - logo.width // 2, y_logo + 65 - logo.height // 2), logo)
+            logo = logo.resize((124, 124), Image.Resampling.LANCZOS)
+            mask = Image.new("L", (124, 124), 0)
+            ImageDraw.Draw(mask).ellipse((0, 0, 123, 123), fill=255)
+            logo_circ = Image.new("RGBA", (124, 124), (255, 255, 255, 0))
+            logo_circ.paste(logo, (0, 0), mask)
+            draw.ellipse([(474, y_logo), (606, y_logo + 132)], fill="#ffffff", outline=COLOR_VINOTINTO, width=3)
+            img.paste(logo_circ, (540 - 62, y_logo + 66 - 62), logo_circ)
         except Exception:
             pass
 
@@ -235,9 +245,9 @@ def dibujar_pie_zona_segura(draw, y_top=1455):
     """
     draw_rounded_rect(draw, [(50, y_top), (1030, y_top + 175)], radius=24, fill="#ffffff", outline=COLOR_VERDE, width=2.5)
     font_dir = get_font("segoeuib.ttf", 26)
-    font_tel = get_font("segoeuib.ttf", 38)
+    font_tel = get_font("segoeuib.ttf", 36)
     draw.text((540, y_top + 25), "Av. Bicentenario, Edif. Multicentro Profesional, Piso Mezzanina Local 03", fill=COLOR_TEXTO_OSCURO, font=font_dir, anchor="mt")
-    draw.text((540, y_top + 85), "📞 (0426) 960.18.58  •  (0291) 317.97.30", fill=COLOR_VINOTINTO, font=font_tel, anchor="mt")
+    draw.text((540, y_top + 85), "Tel: (0426) 960.18.58  •  (0291) 317.97.30", fill=COLOR_VINOTINTO, font=font_tel, anchor="mt")
 
 
 # ==============================================================================
@@ -283,7 +293,7 @@ def generar_estado_tasa_bcv(tasas):
 
     # 5. Métodos de Pago a Tasa BCV (Espaciado amplio)
     draw_rounded_rect(draw, [(50, 1165), (1030, 1435)], radius=24, fill=COLOR_VERDE_BG, outline=COLOR_VERDE, width=2.5)
-    draw.text((540, 1188), "💳 MÉTODOS DE PAGO A TASA BCV", fill=COLOR_VERDE, font=get_font("segoeuib.ttf", 34), anchor="mt")
+    draw.text((540, 1188), "MÉTODOS DE PAGO A TASA BCV", fill=COLOR_VERDE, font=get_font("segoeuib.ttf", 34), anchor="mt")
     
     txt_items = [
         ("• Pago Móvil y Transferencias Bancarias", COLOR_TEXTO_OSCURO),
@@ -318,32 +328,32 @@ def generar_estado_sede_recepcion():
 
     # Tarjeta 1: DIRECCIÓN Y PUNTOS DE REFERENCIA (Unificada y Espaciosa)
     draw_rounded_rect(draw, [(50, 555), (1030, 1005)], radius=26, fill="#ffffff", outline=COLOR_VERDE, width=2.5)
-    draw.text((95, 580), "🏢 DIRECCIÓN Y PUNTOS DE REFERENCIA", fill=COLOR_VERDE, font=get_font("segoeuib.ttf", 34))
+    draw.text((95, 580), "DIRECCIÓN Y PUNTOS DE REFERENCIA", fill=COLOR_VERDE, font=get_font("segoeuib.ttf", 34))
     draw.text((95, 630), "Av. Bicentenario, Edif. Multicentro Profesional Bicentenario", fill=COLOR_TEXTO_OSCURO, font=get_font("segoeuib.ttf", 30))
     
     # Destacado Piso Mezzanina en Vinotinto
     draw_rounded_rect(draw, [(95, 678), (985, 765)], radius=18, fill=COLOR_VINOTINTO_BG, outline=COLOR_VINOTINTO, width=2.5)
     draw.text((540, 698), "PISO MEZZANINA (MZN), LOCAL 03", fill=COLOR_VINOTINTO, font=get_font("segoeuib.ttf", 40), anchor="mt")
     
-    draw.text((95, 785), "👉 Justo al subir la escalera principal de acceso", fill=COLOR_TEXTO_OSCURO, font=get_font("segoeuib.ttf", 30))
+    draw.text((95, 785), "• Justo al subir la escalera principal de acceso", fill=COLOR_TEXTO_OSCURO, font=get_font("segoeuib.ttf", 30))
     
     # Línea divisoria suave
     draw.line([(95, 835), (985, 835)], fill="#e2e8f0", width=2)
 
-    draw.text((95, 855), "📍 Cerca del Hospital Manuel Núñez Tovar", fill=COLOR_TEXTO_OSCURO, font=get_font("segoeuib.ttf", 32))
-    draw.text((95, 910), "📍 Al lado de Comercial COBY y Agencia MRW", fill=COLOR_VINOTINTO, font=get_font("segoeuib.ttf", 32))
+    draw.text((95, 855), "• Cerca del Hospital Manuel Núñez Tovar", fill=COLOR_TEXTO_OSCURO, font=get_font("segoeuib.ttf", 32))
+    draw.text((95, 910), "• Al lado de Comercial COBY y Agencia MRW", fill=COLOR_VINOTINTO, font=get_font("segoeuib.ttf", 32))
     draw.text((95, 960), "Zona céntrica de fácil acceso con estacionamiento", fill=COLOR_GRIS_MEDIO, font=get_font("segoeui.ttf", 25))
 
     # Tarjeta 2: HORARIO DE ATENCIÓN CORRIDO (Amplia y sin apretar)
     draw_rounded_rect(draw, [(50, 1030), (1030, 1430)], radius=26, fill=COLOR_VERDE_BG, outline=COLOR_VERDE, width=2.5)
-    draw.text((95, 1055), "⏰ HORARIOS DE ATENCIÓN (JORNADA CORRIDA)", fill=COLOR_VERDE, font=get_font("segoeuib.ttf", 34))
-    draw.text((95, 1115), "• Lunes a Viernes:  8:30 AM a 5:30 PM", fill=COLOR_TEXTO_OSCURO, font=get_font("segoeuib.ttf", 36))
+    draw.text((95, 1055), "HORARIOS DE ATENCIÓN (JORNADA CORRIDA)", fill=COLOR_VERDE, font=get_font("segoeuib.ttf", 34))
+    draw.text((95, 1115), "• Lunes a Viernes:  8:30 AM a 5:00 PM", fill=COLOR_TEXTO_OSCURO, font=get_font("segoeuib.ttf", 36))
     draw.text((125, 1165), "(Abierto al mediodía para recepción de muestras)", fill=COLOR_VINOTINTO, font=get_font("segoeuib.ttf", 28))
     draw.text((95, 1220), "• Sábados:  9:00 AM a 1:00 PM  (Domingos: Cerrado)", fill=COLOR_TEXTO_OSCURO, font=get_font("segoeuib.ttf", 32))
     
     # Mensaje de Cierre
     draw_rounded_rect(draw, [(95, 1290), (985, 1375)], radius=16, fill="#ffffff", outline=COLOR_VINOTINTO, width=2)
-    draw.text((540, 1315), "🤝 ¡Gracias por preferirnos! Criterio de especialista.", fill=COLOR_VINOTINTO, font=get_font("segoeuib.ttf", 30), anchor="mt")
+    draw.text((540, 1315), "¡Gracias por preferirnos! Criterio de especialista.", fill=COLOR_VINOTINTO, font=get_font("segoeuib.ttf", 30), anchor="mt")
 
     dibujar_pie_zona_segura(draw, y_top=1455)
 
@@ -370,7 +380,7 @@ def generar_estado_servicios():
     draw_rounded_rect(draw, [(50, 555), (1030, 1260)], radius=26, fill="#ffffff", outline=COLOR_VERDE, width=2.5)
     
     # Encabezado "Procesamientos de:"
-    draw.text((100, 580), "🔬 Procesamientos de:", fill=COLOR_VERDE, font=get_font("segoeuib.ttf", 42))
+    draw.text((100, 580), "Procesamientos de:", fill=COLOR_VERDE, font=get_font("segoeuib.ttf", 42))
     draw.line([(100, 635), (980, 635)], fill="#e2e8f0", width=2)
 
     # Los 6 ítems exactos del cartel en LETRAS EXTRA GRANDES (48px BOLD)
@@ -392,7 +402,7 @@ def generar_estado_servicios():
 
     # Banner "ESTAMOS A SU SERVICIO" (Holgado, Y: 1285 a 1445 px)
     draw_rounded_rect(draw, [(50, 1285), (1030, 1445)], radius=24, fill=COLOR_VERDE_BG, outline=COLOR_VERDE, width=3)
-    draw.text((540, 1310), "✨ ESTAMOS A SU SERVICIO", fill=COLOR_VERDE, font=get_font("segoeuib.ttf", 42), anchor="mt")
+    draw.text((540, 1310), "ESTAMOS A SU SERVICIO", fill=COLOR_VERDE, font=get_font("segoeuib.ttf", 42), anchor="mt")
     draw.text((540, 1375), "Más de 48.400 Casos Evaluados • 20+ Años de Experiencia", fill=COLOR_VINOTINTO, font=get_font("segoeuib.ttf", 28), anchor="mt")
 
     # Pie institucional (termina en Y = 1630 px, dejando 290px libres al final)

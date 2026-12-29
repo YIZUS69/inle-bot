@@ -44,19 +44,26 @@ for (const envPath of [path.join(__dirname, '.env'), path.join(__dirname, '..', 
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const API_TOKEN = (process.env.WHATSAPP_API_TOKEN || 'kC5pFjc0Xa9Zm7sz6NJUPSWl2xK1higE').trim();
+const API_TOKEN = (process.env.WHATSAPP_API_TOKEN || '').trim();
+const TORK_PANEL_URL = (process.env.TORK_PANEL_URL || 'https://siap-backend-jr0l.onrender.com/whatsapp').trim();
+
+function hasValidApiAuth(req) {
+    if (!API_TOKEN) return false;
+    const authHeader = req.headers.authorization || '';
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const headerToken = (req.headers['x-api-token'] || '').toString().trim();
+    const provided = bearer || headerToken;
+    if (!provided) return false;
+    const expectedBuf = Buffer.from(API_TOKEN);
+    const providedBuf = Buffer.from(provided);
+    return providedBuf.length === expectedBuf.length && crypto.timingSafeEqual(providedBuf, expectedBuf);
+}
 
 function requireApiAuth(req, res, next) {
     if (!API_TOKEN) {
         return res.status(503).json({ ok: false, error: 'WHATSAPP_API_TOKEN no configurado en el servidor.' });
     }
-    const authHeader = req.headers.authorization || '';
-    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    const headerToken = (req.headers['x-api-token'] || '').toString().trim();
-    const provided = bearer || headerToken;
-    const expectedBuf = Buffer.from(API_TOKEN);
-    const providedBuf = Buffer.from(provided);
-    if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
+    if (!hasValidApiAuth(req)) {
         return res.status(401).json({ ok: false, error: 'No autorizado. Token inválido o faltante.' });
     }
     next();
@@ -857,6 +864,12 @@ app.get(['/api/ping', '/whatsapp/api/ping'], (req, res) => {
 });
 
 app.get(['/', '/whatsapp'], async (req, res) => {
+    // Seguridad: si se accede directo al dominio del bot sin pasar por el proxy autenticado de TORK,
+    // redirigir al panel seguro /whatsapp dentro de TORK (evita exponer QR, teléfono o tokens).
+    if (!hasValidApiAuth(req)) {
+        return res.redirect(302, TORK_PANEL_URL);
+    }
+
     let qrImageHtml = '';
 
     if (connectionStatus === 'esperando_qr' && lastQR) {
@@ -920,6 +933,11 @@ app.get(['/', '/whatsapp'], async (req, res) => {
             </div>
 
             <div id="status-msg" class="text-xs text-slate-400 min-h-[1.5rem] mt-3"></div>
+            <div class="mt-5 pt-4 border-t border-slate-700/70">
+                <a href="/" class="inline-flex items-center gap-2 text-xs font-semibold text-emerald-300 hover:text-emerald-200 underline underline-offset-4">
+                    &larr; Volver al Sistema Médico TORK INLE
+                </a>
+            </div>
         </div>
 
         <script>
@@ -927,26 +945,21 @@ app.get(['/', '/whatsapp'], async (req, res) => {
                 return '/whatsapp' + endpoint;
             }
 
-            function getAuthHeaders() {
-                const token = sessionStorage.getItem('wa_api_token') || ${JSON.stringify(API_TOKEN)};
-                return token ? { 'Authorization': 'Bearer ' + token } : {};
-            }
-
             async function fetchWithAuth(endpoint, options = {}) {
-                let headers = { ...(options.headers || {}), ...getAuthHeaders() };
-                let res = await fetch(getApiUrl(endpoint), { ...options, headers });
-                if (res.status === 404) {
-                    res = await fetch(endpoint, { ...options, headers });
-                }
+                const headers = {
+                    'Content-Type': 'application/json',
+                    ...(options.headers || {})
+                };
+                const res = await fetch(getApiUrl(endpoint), {
+                    body: options.body || '{}',
+                    ...options,
+                    headers
+                });
                 if (res.status === 401) {
-                    const token = prompt('Ingrese el token de seguridad (WHATSAPP_API_TOKEN):');
-                    if (token) {
-                        sessionStorage.setItem('wa_api_token', token.trim());
-                        headers = { ...(options.headers || {}), 'Authorization': 'Bearer ' + token.trim() };
-                        res = await fetch(getApiUrl(endpoint), { ...options, headers });
-                        if (res.status === 404) {
-                            res = await fetch(endpoint, { ...options, headers });
-                        }
+                    const msg = document.getElementById('status-msg');
+                    if (msg) {
+                        msg.innerText = '⚠️ Su sesión de TORK expiró. Vuelva a TORK e inicie sesión nuevamente.';
+                        msg.className = 'text-xs text-amber-400 mt-3 font-semibold';
                     }
                 }
                 return res;
@@ -1166,7 +1179,7 @@ app.post(['/api/enviar-mensaje', '/whatsapp/api/enviar-mensaje'], requireApiAuth
             return res.status(400).json({ ok: false, error: `El número +${waNumber} no tiene WhatsApp activo.` });
         }
 
-        // Los mensajes enviados explícitamente desde SIAP (/api/enviar-mensaje) son notificaciones oficiales
+        // Los mensajes enviados explícitamente desde TORK (/api/enviar-mensaje) son notificaciones oficiales
         // del sistema y NO deben ser bloqueados por la pausa del chatbot conversacional.
         if (req.body?.respetarPausa === true && (estaEnPausa(jid) || estaEnPausa(waNumber))) {
             addWaLog('msg_silenced', { phone: maskPhone(waNumber) });
