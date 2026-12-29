@@ -369,6 +369,62 @@ function consultarBotPython(texto) {
 let sessionKeyCol = 'key'; // Detectado automáticamente ('key' o 'id') según esquema real en Supabase
 let sessionSyncRunning = false;
 let sessionSyncPending = false;
+let sessionCleanupRunning = false;
+const syncedFileHashes = new Map();
+const SESSION_SECRET_RETENTION_DAYS = Math.max(3, parseInt(process.env.WA_SECRET_RETENTION_DAYS || '14', 10) || 14);
+const SESSION_MIN_VALID_UNIX_S = 1700000000; // Nov 2023: evita purgas accidentales si el reloj está desajustado
+
+function sha1Hex(rawStr) {
+    return crypto.createHash('sha1').update(String(rawStr || ''), 'utf8').digest('hex');
+}
+
+function isExpiredMessageSecretContent(fileName, rawData, nowSec = Math.floor(Date.now() / 1000), retentionDays = SESSION_SECRET_RETENTION_DAYS) {
+    if (!fileName || !fileName.startsWith('message-secret-') || !fileName.endsWith('.json')) {
+        return false;
+    }
+    if (!Number.isFinite(nowSec) || nowSec < SESSION_MIN_VALID_UNIX_S) {
+        return false;
+    }
+    let obj;
+    try {
+        obj = typeof rawData === 'string' ? JSON.parse(rawData) : rawData;
+    } catch (e) {
+        return false;
+    }
+    if (!obj || typeof obj !== 'object') {
+        return false;
+    }
+    if (typeof obj.expiresAtS === 'number' && Number.isFinite(obj.expiresAtS) && obj.expiresAtS > 0) {
+        // Gracia de 1 hora tras expiración (ej. estados a las 24h o mensajes temporales)
+        if (obj.expiresAtS < (nowSec - 3600)) {
+            return true;
+        }
+    }
+    const ts = obj.timestampS;
+    if (typeof ts === 'number' && Number.isFinite(ts) && ts > 0) {
+        if (fileName.startsWith('message-secret-status@broadcast') && ts < (nowSec - 48 * 3600)) {
+            return true;
+        }
+        if (ts < (nowSec - retentionDays * 86400)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+async function deleteSessionKeysBatch(keys) {
+    if (!pool || !Array.isArray(keys) || keys.length === 0) return 0;
+    let totalDeleted = 0;
+    for (let i = 0; i < keys.length; i += 500) {
+        const chunk = keys.slice(i, i + 500);
+        const delRes = await pool.query(
+            `DELETE FROM whatsapp_session WHERE "${sessionKeyCol}" = ANY($1::text[])`,
+            [chunk]
+        );
+        totalDeleted += Number(delRes.rowCount || 0);
+    }
+    return totalDeleted;
+}
 
 async function initSessionTable() {
     if (!pool) return;
@@ -442,6 +498,7 @@ async function deletePauseFromDB(cleanId) {
 }
 
 async function clearSessionFromDB() {
+    syncedFileHashes.clear();
     if (!pool) return;
     try {
         await pool.query('DELETE FROM whatsapp_session');
@@ -452,6 +509,7 @@ async function clearSessionFromDB() {
 }
 
 async function restoreSessionFromDB(authDir) {
+    syncedFileHashes.clear();
     if (!pool) return;
     try {
         if (!fs.existsSync(authDir)) {
@@ -459,15 +517,32 @@ async function restoreSessionFromDB(authDir) {
         }
         const res = await pool.query(`SELECT "${sessionKeyCol}" AS k, data FROM whatsapp_session`);
         if (res.rows && res.rows.length > 0) {
-            console.log(`[Supabase Auth] 📥 Restaurando ${res.rows.length} archivos de sesión desde Supabase...`);
+            const nowSec = Math.floor(Date.now() / 1000);
+            const expiredKeys = [];
+            let restoredCount = 0;
+            console.log(`[Supabase Auth] 📥 Verificando ${res.rows.length} archivos de sesión en Supabase...`);
             for (const row of res.rows) {
-                const safeName = path.basename(String(row.k || ''));
+                const rawKey = String(row.k || '');
+                const safeName = path.basename(rawKey);
                 if (!safeName) continue;
+                const rawData = typeof row.data === 'string' ? row.data : String(row.data ?? '');
+                if (isExpiredMessageSecretContent(safeName, rawData, nowSec)) {
+                    expiredKeys.push(rawKey);
+                    continue;
+                }
                 const filePath = path.join(authDir, safeName);
-                fs.writeFileSync(filePath, row.data, 'utf-8');
+                fs.writeFileSync(filePath, rawData, 'utf-8');
+                syncedFileHashes.set(safeName, sha1Hex(rawData));
+                restoredCount++;
             }
-            console.log('[Supabase Auth] ✅ Sesión de WhatsApp restaurada con éxito desde la nube.');
-            addWaLog('session_restored', { count: res.rows.length, col: sessionKeyCol });
+            let purgedDb = 0;
+            if (expiredKeys.length > 0) {
+                purgedDb = await deleteSessionKeysBatch(expiredKeys);
+                console.log(`[Supabase Auth] 🧹 Purgados ${purgedDb} message-secret expirados (estados >24h / mensajes >${SESSION_SECRET_RETENTION_DAYS}d).`);
+                addWaLog('session_cleanup', { origin: 'startup', purgedDb, restoredCount });
+            }
+            console.log(`[Supabase Auth] ✅ ${restoredCount} archivos activos restaurados desde la nube.`);
+            addWaLog('session_restored', { count: restoredCount, purged: purgedDb, col: sessionKeyCol });
         } else {
             console.log('[Supabase Auth] No hay sesión previa en Supabase. Esperando primer escaneo de QR.');
         }
@@ -479,7 +554,7 @@ async function restoreSessionFromDB(authDir) {
 
 async function syncAllSessionFilesToDB(authDir) {
     if (!pool) return;
-    if (sessionSyncRunning) {
+    if (sessionSyncRunning || sessionCleanupRunning) {
         sessionSyncPending = true;
         return;
     }
@@ -490,6 +565,8 @@ async function syncAllSessionFilesToDB(authDir) {
             if (!fs.existsSync(authDir)) break;
             const files = fs.readdirSync(authDir);
             let synced = 0;
+            let skipped = 0;
+            const nowSec = Math.floor(Date.now() / 1000);
             for (const fileName of files) {
                 if (fileName.endsWith('.tmp')) continue;
                 const filePath = path.join(authDir, fileName);
@@ -503,21 +580,124 @@ async function syncAllSessionFilesToDB(authDir) {
                     throw fe;
                 }
                 if (fileData !== null) {
+                    if (isExpiredMessageSecretContent(fileName, fileData, nowSec)) {
+                        skipped++;
+                        continue;
+                    }
+                    const digest = sha1Hex(fileData);
+                    if (syncedFileHashes.get(fileName) === digest) {
+                        skipped++;
+                        continue;
+                    }
                     await pool.query(`
                         INSERT INTO whatsapp_session ("${sessionKeyCol}", data, updated_at)
                         VALUES ($1, $2, NOW())
                         ON CONFLICT ("${sessionKeyCol}") DO UPDATE SET data = EXCLUDED.data, updated_at = NOW();
                     `, [fileName, fileData]);
+                    syncedFileHashes.set(fileName, digest);
                     synced++;
                 }
             }
-            console.log(`[Supabase Auth] 💾 ${synced} archivos de sesión respaldados en Supabase.`);
-        } while (sessionSyncPending);
+            if (synced > 0) {
+                console.log(`[Supabase Auth] 💾 ${synced} archivos nuevos/actualizados respaldados (${skipped} sin cambios omitidos).`);
+            }
+        } while (sessionSyncPending && !sessionCleanupRunning);
     } catch (e) {
         console.error('[Error syncAllSessionFilesToDB]:', e.message);
         addWaLog('session_sync_error', { error: e.message });
     } finally {
         sessionSyncRunning = false;
+    }
+}
+
+async function limpiarCacheSesion(authDir, origen = 'manual', retentionDays = SESSION_SECRET_RETENTION_DAYS) {
+    if (sessionCleanupRunning) {
+        return { ok: false, error: 'Ya hay una limpieza en curso.' };
+    }
+    sessionCleanupRunning = true;
+    try {
+        while (sessionSyncRunning) {
+            await new Promise(r => setTimeout(r, 150));
+        }
+        const nowSec = Math.floor(Date.now() / 1000);
+        const expiredDiskKeys = [];
+        let inspectedDisk = 0;
+        let remainingSecrets = 0;
+
+        if (fs.existsSync(authDir)) {
+            const files = fs.readdirSync(authDir);
+            for (const fileName of files) {
+                if (!fileName.startsWith('message-secret-') || !fileName.endsWith('.json')) continue;
+                inspectedDisk++;
+                const filePath = path.join(authDir, fileName);
+                try {
+                    const st = fs.statSync(filePath);
+                    if (!st.isFile()) continue;
+                    const rawData = fs.readFileSync(filePath, 'utf-8');
+                    if (isExpiredMessageSecretContent(fileName, rawData, nowSec, retentionDays)) {
+                        fs.unlinkSync(filePath);
+                        syncedFileHashes.delete(fileName);
+                        expiredDiskKeys.push(fileName);
+                    } else {
+                        remainingSecrets++;
+                    }
+                } catch (fe) {
+                    if (fe.code !== 'ENOENT') {
+                        console.error(`[Cleanup Error archivo ${fileName}]:`, fe.message);
+                    }
+                }
+            }
+        }
+
+        let purgedDb = 0;
+        if (pool) {
+            if (expiredDiskKeys.length > 0) {
+                purgedDb += await deleteSessionKeysBatch(expiredDiskKeys);
+            }
+            // Barrido en BD por si existieran registros huérfanos no presentes en disco local
+            const dbSecrets = await pool.query(
+                `SELECT "${sessionKeyCol}" AS k, data FROM whatsapp_session WHERE "${sessionKeyCol}" LIKE 'message-secret-%'`
+            );
+            const expiredDbOrphans = [];
+            const diskSet = new Set(expiredDiskKeys);
+            for (const row of (dbSecrets.rows || [])) {
+                const rawKey = String(row.k || '');
+                const safeName = path.basename(rawKey);
+                if (!safeName || diskSet.has(rawKey)) continue;
+                const rawData = typeof row.data === 'string' ? row.data : String(row.data ?? '');
+                if (isExpiredMessageSecretContent(safeName, rawData, nowSec, retentionDays)) {
+                    expiredDbOrphans.push(rawKey);
+                    syncedFileHashes.delete(safeName);
+                }
+            }
+            if (expiredDbOrphans.length > 0) {
+                purgedDb += await deleteSessionKeysBatch(expiredDbOrphans);
+            }
+        }
+
+        const totalFilesRemaining = fs.existsSync(authDir) ? fs.readdirSync(authDir).filter(f => !f.endsWith('.tmp')).length : 0;
+        const summary = {
+            ok: true,
+            origin: origen,
+            retentionDays,
+            inspectedSecrets: inspectedDisk,
+            purgedDisk: expiredDiskKeys.length,
+            purgedDb,
+            remainingSecrets,
+            totalFilesRemaining,
+        };
+        console.log(`[Limpieza Caché Bot (${origen})] Purgados disco=${summary.purgedDisk}, BD=${summary.purgedDb} | message-secret activos=${summary.remainingSecrets} | archivos totales=${summary.totalFilesRemaining}`);
+        addWaLog('session_cleanup', summary);
+        return summary;
+    } catch (e) {
+        console.error('[Error limpiarCacheSesion]:', e.message);
+        addWaLog('session_cleanup_error', { origin: origen, error: e.message });
+        return { ok: false, error: e.message };
+    } finally {
+        sessionCleanupRunning = false;
+        if (sessionSyncPending && pool) {
+            syncAllSessionFilesToDB(authDir).catch(() => {});
+        }
     }
 }
 
@@ -928,12 +1108,24 @@ async function publicarEstadosHoy(origen = 'manual') {
 }
 
 // Programador Cron: Todos los días a las 5:00 PM (17:00 hora oficial Venezuela)
-cron.schedule('0 17 * * *', () => {
-    console.log('\n[17:00 VE DETECTADO] Enviando estados diarios al chat propio y 04249175106...');
-    publicarEstadosHoy('cron_5pm');
-}, {
-    timezone: "America/Caracas"
-});
+function iniciarCronsBot() {
+    cron.schedule('0 17 * * *', () => {
+        console.log('\n[17:00 VE DETECTADO] Enviando estados diarios al chat propio y 04249175106...');
+        publicarEstadosHoy('cron_5pm');
+    }, {
+        timezone: "America/Caracas"
+    });
+
+    // Limpieza automática semanal: todos los domingos a las 3:00 AM (VE) purga caché expirado sin cerrar sesión
+    cron.schedule('0 3 * * 0', () => {
+        console.log('\n[DOMINGO 3:00 AM VE] Ejecutando limpieza automática semanal de caché de sesión...');
+        limpiarCacheSesion(path.join(__dirname, 'auth_info_baileys'), 'cron_semanal').catch((e) => {
+            console.error('[Error cron limpieza semanal]:', e.message);
+        });
+    }, {
+        timezone: "America/Caracas"
+    });
+}
 
 // ==============================================================================
 // RUTAS Y PANEL WEB (Accesible en /whatsapp)
@@ -977,6 +1169,9 @@ app.get(['/', '/whatsapp'], async (req, res) => {
                 <p class="text-[11px] text-emerald-800/80 mt-3 font-medium">
                     Envío automático diario a las <strong>5:00 PM (VE)</strong> al chat propio ("Tú") y al <strong>0424-9175106</strong> para reenviar a Mi Estado.
                 </p>
+                <p class="text-[10px] text-emerald-800/70 mt-1">
+                    🧹 Limpieza automática de caché expirado cada <strong>domingo 3:00 AM (VE)</strong> (conserva su sesión activa).
+                </p>
             </div>
             <div class="mt-6 flex flex-col sm:flex-row flex-wrap items-center justify-center gap-3">
                 <button onclick="publicarEstadosAhora()" class="w-full sm:w-auto px-5 py-3 bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white font-bold text-sm rounded-xl shadow-lg transition-all flex items-center justify-center gap-2">
@@ -985,6 +1180,9 @@ app.get(['/', '/whatsapp'], async (req, res) => {
                 <a href="/whatsapp/api/descargar-estados" download="INLE_Estados_Hoy.zip" class="w-full sm:w-auto px-5 py-3 bg-sky-600 hover:bg-sky-500 active:scale-95 text-white font-bold text-sm rounded-xl shadow-lg transition-all flex items-center justify-center gap-2">
                     ⬇️ Descargar 3 Imágenes (.zip)
                 </a>
+                <button onclick="limpiarCacheAhora()" class="w-full sm:w-auto px-4 py-3 bg-amber-600 hover:bg-amber-500 active:scale-95 text-white font-bold text-xs rounded-xl shadow-lg transition-all flex items-center justify-center gap-2" title="Elimina secretos de estados y mensajes viejos (>14 días) sin cerrar WhatsApp">
+                    🧹 Limpiar Caché Ahora
+                </button>
                 <button onclick="cerrarBotAhora()" class="w-full sm:w-auto px-5 py-3 bg-rose-600 hover:bg-rose-500 active:scale-95 text-white font-bold text-sm rounded-xl shadow-lg transition-all flex items-center justify-center gap-2">
                     🔴 Cerrar Bot / Desconectar
                 </button>
@@ -1063,6 +1261,26 @@ app.get(['/', '/whatsapp'], async (req, res) => {
                         msg.className = 'text-xs text-emerald-400 mt-3 font-semibold';
                     } else {
                         msg.innerText = '⚠️ ' + (data.mensaje || 'No se pudieron enviar.');
+                        msg.className = 'text-xs text-amber-400 mt-3 font-semibold';
+                    }
+                } catch(e) {
+                    msg.innerText = '⚠️ Error comunicando con el servidor en la nube.';
+                    msg.className = 'text-xs text-rose-400 mt-3 font-semibold';
+                }
+            }
+
+            async function limpiarCacheAhora() {
+                const msg = document.getElementById('status-msg');
+                msg.innerText = '⏳ Purgando claves expiradas de mensajes/estados en disco y Supabase...';
+                msg.className = 'text-xs text-amber-300 mt-3 font-semibold animate-pulse';
+                try {
+                    const res = await fetchWithAuth('/api/limpiar-sesion', { method: 'POST' });
+                    const data = await res.json();
+                    if (data.ok) {
+                        msg.innerText = '✅ ' + data.mensaje;
+                        msg.className = 'text-xs text-emerald-400 mt-3 font-semibold';
+                    } else {
+                        msg.innerText = '⚠️ ' + (data.error || data.mensaje || 'No se pudo limpiar caché.');
                         msg.className = 'text-xs text-amber-400 mt-3 font-semibold';
                     }
                 } catch(e) {
@@ -1151,6 +1369,19 @@ app.get(['/api/descargar-estados', '/whatsapp/api/descargar-estados'], requireAp
         try { if (fs.existsSync(tmpZip)) fs.unlinkSync(tmpZip); } catch (err2) {}
         res.status(500).json({ ok: false, error: e.message });
     }
+});
+
+// Endpoint para limpiar caché expirado de sesión WhatsApp sin cerrar sesión
+app.post(['/api/limpiar-sesion', '/whatsapp/api/limpiar-sesion'], requireApiAuth, async (req, res) => {
+    const authDir = path.join(__dirname, 'auth_info_baileys');
+    const summary = await limpiarCacheSesion(authDir, 'manual');
+    if (summary.ok) {
+        return res.json({
+            ...summary,
+            mensaje: `Limpieza completada: ${summary.purgedDb} registros expirados eliminados de Supabase y ${summary.purgedDisk} de disco (${summary.remainingSecrets} claves recientes activas).`
+        });
+    }
+    res.status(500).json(summary);
 });
 
 // Endpoint para cerrar sesión y desconectar el bot
@@ -1378,10 +1609,22 @@ app.post(['/api/despausar-bot', '/whatsapp/api/despausar-bot'], requireApiAuth, 
     res.json({ ok: true, mensaje: `Bot reactivado exitosamente para ${telefono}.` });
 });
 
-app.listen(PORT, () => {
-    console.log(`\n=============================================================`);
-    console.log(` SERVIDOR WHATSAPP INLE ESCUCHANDO EN PUERTO ${PORT}`);
-    console.log(` Panel web: http://localhost:${PORT}`);
-    console.log(`=============================================================\n`);
-    conectarWhatsApp();
-});
+if (require.main === module) {
+    iniciarCronsBot();
+    app.listen(PORT, () => {
+        console.log(`\n=============================================================`);
+        console.log(` SERVIDOR WHATSAPP INLE ESCUCHANDO EN PUERTO ${PORT}`);
+        console.log(` Panel web: http://localhost:${PORT}`);
+        console.log(`=============================================================\n`);
+        conectarWhatsApp();
+    });
+}
+
+module.exports = {
+    isExpiredMessageSecretContent,
+    limpiarCacheSesion,
+    restoreSessionFromDB,
+    syncAllSessionFilesToDB,
+    sha1Hex,
+    _setPoolForTest: (p, keyCol = 'key') => { pool = p; sessionKeyCol = keyCol; },
+};
