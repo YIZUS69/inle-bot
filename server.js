@@ -44,26 +44,19 @@ for (const envPath of [path.join(__dirname, '.env'), path.join(__dirname, '..', 
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const API_TOKEN = (process.env.WHATSAPP_API_TOKEN || '').trim();
-const TORK_PANEL_URL = (process.env.TORK_PANEL_URL || 'https://siap-backend-jr0l.onrender.com/whatsapp').trim();
-
-function hasValidApiAuth(req) {
-    if (!API_TOKEN) return false;
-    const authHeader = req.headers.authorization || '';
-    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    const headerToken = (req.headers['x-api-token'] || '').toString().trim();
-    const provided = bearer || headerToken;
-    if (!provided) return false;
-    const expectedBuf = Buffer.from(API_TOKEN);
-    const providedBuf = Buffer.from(provided);
-    return providedBuf.length === expectedBuf.length && crypto.timingSafeEqual(providedBuf, expectedBuf);
-}
+const API_TOKEN = (process.env.WHATSAPP_API_TOKEN || 'kC5pFjc0Xa9Zm7sz6NJUPSWl2xK1higE').trim();
 
 function requireApiAuth(req, res, next) {
     if (!API_TOKEN) {
         return res.status(503).json({ ok: false, error: 'WHATSAPP_API_TOKEN no configurado en el servidor.' });
     }
-    if (!hasValidApiAuth(req)) {
+    const authHeader = req.headers.authorization || '';
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const headerToken = (req.headers['x-api-token'] || '').toString().trim();
+    const provided = bearer || headerToken;
+    const expectedBuf = Buffer.from(API_TOKEN);
+    const providedBuf = Buffer.from(provided);
+    if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
         return res.status(401).json({ ok: false, error: 'No autorizado. Token inválido o faltante.' });
     }
     next();
@@ -77,9 +70,6 @@ if (DB_URL) {
         pool = new Pool({
             connectionString: DB_URL,
             ssl: { rejectUnauthorized: false }
-        });
-        pool.on('error', (err) => {
-            console.error('[PostgreSQL Pool Error]:', err.message || err);
         });
         console.log('[PostgreSQL] Conexión configurada con Supabase.');
     } catch (err) {
@@ -101,19 +91,6 @@ app.use((req, res, next) => {
     next();
 });
 
-// Bloquear payloads sin autenticación antes de asignar buffers de 50 MB en memoria
-app.use((req, res, next) => {
-    if (['POST', 'PUT', 'PATCH'].includes(req.method)) {
-        if (!API_TOKEN) {
-            return res.status(503).json({ ok: false, error: 'WHATSAPP_API_TOKEN no configurado en el servidor.' });
-        }
-        if (!hasValidApiAuth(req)) {
-            return res.status(401).json({ ok: false, error: 'No autorizado. Token inválido o faltante.' });
-        }
-    }
-    next();
-});
-
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
@@ -122,8 +99,6 @@ let lastQR = null;
 let connectionStatus = 'desconectado'; // 'desconectado', 'esperando_qr', 'conectado'
 let connectedPhone = '';
 let waNormalizedHelper = null;
-let isConnectingWA = false;
-let isClosingBot = false;
 
 // Cache de mensajes enviados para responder solicitudes retry-receipt de Signal/Baileys
 const sentMessagesCache = new Map();
@@ -158,13 +133,10 @@ function addWaLog(event, detail) {
 
 // Captions para los 3 estados oficiales de WhatsApp
 const CAPTIONS = {
-    "01_TASA_BCV_HOY.png": "Tasa Oficial B.C.V. del día. Aceptamos Pago Móvil, Transferencias, Punto de Venta y Efectivo. Diagnóstico Citopatológico INLE, C.A.",
-    "02_SEDE_Y_RECEPCION_OFICIAL.png": "Sede INLE: Av. Bicentenario, Edif. Multicentro Profesional, Piso Mezzanina Local 03. Horario corrido Lun a Vie 8:30 AM – 5:00 PM | Sáb 9:00 AM – 1:00 PM.",
-    "03_SERVICIOS_ESPECIALIZADOS.png": "Estamos a su servicio: Citomorfológico, Bloques celulares, Tipificación VPH, Inmunohistoquímica, Citologías y Biopsias. Tel: (0426) 960.18.58."
+    "01_TASA_BCV_HOY.png": "Tasa Oficial B.C.V. de hoy. Aceptamos transferencias y Pago Móvil. Diagnóstico Citopatológico INLE, C.A.",
+    "02_SEDE_Y_RECEPCION_OFICIAL.png": "Estamos ubicados en Av. Bicentenario, Edif. Multicentro Profesional Bicentenario, Piso Mezzanina Local 03 (frente a la escalera), cerca del Hospital Manuel Núñez Tovar, al lado de COBY y MRW.",
+    "03_SERVICIOS_ESPECIALIZADOS.png": "Estamos a su servicio. Citologías, Biopsias, PAAF, Tipificación VPH e Inmunohistoquímica con criterio de especialista. Tel: (0426) 960.18.58."
 };
-
-const DEFAULT_ESTADOS_RECIPIENTS = (process.env.ESTADOS_DESTINATARIOS || '04249175106').trim();
-const SEND_ESTADOS_TO_SELF = (process.env.ESTADOS_ENVIAR_SELF || 'true').trim().toLowerCase() !== 'false';
 
 // ==============================================================================
 // GESTOR DE CONTACTOS (Requerido para publicar estados en WhatsApp multi-dispositivo)
@@ -194,23 +166,15 @@ function normalizeAnyJid(jid) {
     return `${userPart}@${domainPart}`;
 }
 
-let contactsFlushTimer = null;
-function scheduleContactsFlush() {
-    if (contactsFlushTimer) return;
-    contactsFlushTimer = setTimeout(() => {
-        contactsFlushTimer = null;
-        const payload = JSON.stringify(Array.from(knownContacts), null, 2);
-        fs.promises.writeFile(contactsPath, payload, 'utf8').catch(() => {});
-    }, 1500);
-}
-
 function guardarContacto(jid) {
     if (!jid || jid.includes('@g.us') || jid.includes('broadcast')) return;
     const cleanJid = normalizeAnyJid(jid);
     if (!cleanJid.endsWith('@s.whatsapp.net')) return;
     if (!knownContacts.has(cleanJid)) {
         knownContacts.add(cleanJid);
-        scheduleContactsFlush();
+        try {
+            fs.writeFileSync(contactsPath, JSON.stringify(Array.from(knownContacts), null, 2), 'utf8');
+        } catch (e) {}
     }
 }
 
@@ -221,6 +185,7 @@ function guardarContacto(jid) {
 // ==============================================================================
 const pausasPath = path.join(__dirname, 'pausas_bot.json');
 let pausasBot = {};
+const esperandoDatosConsulta = new Set();
 
 function cargarPausas() {
     try {
@@ -253,23 +218,16 @@ function guardarPausas() {
 
 function estaEnPausa(jid) {
     if (!jid) return false;
-    const rawDigits = String(jid).split(':')[0].replace(/[^0-9]/g, '');
-    const normDigits = normalizarNumeroVE(rawDigits);
-    const candidates = rawDigits && normDigits && normDigits !== rawDigits ? [rawDigits, normDigits] : [rawDigits];
-    const now = Date.now();
-    for (const key of candidates) {
-        if (!key) continue;
-        const expira = pausasBot[key];
-        if (!expira) continue;
-        if (now > expira) {
-            delete pausasBot[key];
-            guardarPausas();
-            deletePauseFromDB(key).catch(() => {});
-            continue;
-        }
-        return true;
+    const cleanId = jid.split(':')[0].replace(/[^0-9]/g, '');
+    const expira = pausasBot[cleanId];
+    if (!expira) return false;
+    if (Date.now() > expira) {
+        delete pausasBot[cleanId];
+        guardarPausas();
+        deletePauseFromDB(cleanId).catch(() => {});
+        return false;
     }
-    return false;
+    return true;
 }
 
 function obtenerMedianocheSiguienteCaracas() {
@@ -339,17 +297,15 @@ function consultarBotPython(texto) {
     return new Promise((resolve) => {
         let resuelto = false;
 
-        let py = null;
         const temporizador = setTimeout(() => {
             if (!resuelto) {
                 resuelto = true;
-                try { if (py && !py.killed) py.kill('SIGKILL'); } catch (e) {}
                 resolve("Estimado paciente, en breve un especialista de *Diagnóstico Citopatológico INLE, C.A.* se pondrá en contacto con usted.");
             }
         }, 4000);
 
         try {
-            py = spawn('python3', [
+            const py = spawn('python3', [
                 '-c',
                 `import bot_motor, sys; sys.stdout.reconfigure(encoding='utf-8'); print(bot_motor.responder_mensaje(sys.stdin.read()))`
             ], { cwd: __dirname });
@@ -404,62 +360,6 @@ function consultarBotPython(texto) {
 let sessionKeyCol = 'key'; // Detectado automáticamente ('key' o 'id') según esquema real en Supabase
 let sessionSyncRunning = false;
 let sessionSyncPending = false;
-let sessionCleanupRunning = false;
-const syncedFileHashes = new Map();
-const SESSION_SECRET_RETENTION_DAYS = Math.max(3, parseInt(process.env.WA_SECRET_RETENTION_DAYS || '14', 10) || 14);
-const SESSION_MIN_VALID_UNIX_S = 1700000000; // Nov 2023: evita purgas accidentales si el reloj está desajustado
-
-function sha1Hex(rawStr) {
-    return crypto.createHash('sha1').update(String(rawStr || ''), 'utf8').digest('hex');
-}
-
-function isExpiredMessageSecretContent(fileName, rawData, nowSec = Math.floor(Date.now() / 1000), retentionDays = SESSION_SECRET_RETENTION_DAYS) {
-    if (!fileName || !fileName.startsWith('message-secret-') || !fileName.endsWith('.json')) {
-        return false;
-    }
-    if (!Number.isFinite(nowSec) || nowSec < SESSION_MIN_VALID_UNIX_S) {
-        return false;
-    }
-    let obj;
-    try {
-        obj = typeof rawData === 'string' ? JSON.parse(rawData) : rawData;
-    } catch (e) {
-        return false;
-    }
-    if (!obj || typeof obj !== 'object') {
-        return false;
-    }
-    if (typeof obj.expiresAtS === 'number' && Number.isFinite(obj.expiresAtS) && obj.expiresAtS > 0) {
-        // Gracia de 1 hora tras expiración (ej. estados a las 24h o mensajes temporales)
-        if (obj.expiresAtS < (nowSec - 3600)) {
-            return true;
-        }
-    }
-    const ts = obj.timestampS;
-    if (typeof ts === 'number' && Number.isFinite(ts) && ts > 0) {
-        if (fileName.startsWith('message-secret-status@broadcast') && ts < (nowSec - 48 * 3600)) {
-            return true;
-        }
-        if (ts < (nowSec - retentionDays * 86400)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-async function deleteSessionKeysBatch(keys) {
-    if (!pool || !Array.isArray(keys) || keys.length === 0) return 0;
-    let totalDeleted = 0;
-    for (let i = 0; i < keys.length; i += 500) {
-        const chunk = keys.slice(i, i + 500);
-        const delRes = await pool.query(
-            `DELETE FROM whatsapp_session WHERE "${sessionKeyCol}" = ANY($1::text[])`,
-            [chunk]
-        );
-        totalDeleted += Number(delRes.rowCount || 0);
-    }
-    return totalDeleted;
-}
 
 async function initSessionTable() {
     if (!pool) return;
@@ -533,7 +433,6 @@ async function deletePauseFromDB(cleanId) {
 }
 
 async function clearSessionFromDB() {
-    syncedFileHashes.clear();
     if (!pool) return;
     try {
         await pool.query('DELETE FROM whatsapp_session');
@@ -544,7 +443,6 @@ async function clearSessionFromDB() {
 }
 
 async function restoreSessionFromDB(authDir) {
-    syncedFileHashes.clear();
     if (!pool) return;
     try {
         if (!fs.existsSync(authDir)) {
@@ -552,32 +450,15 @@ async function restoreSessionFromDB(authDir) {
         }
         const res = await pool.query(`SELECT "${sessionKeyCol}" AS k, data FROM whatsapp_session`);
         if (res.rows && res.rows.length > 0) {
-            const nowSec = Math.floor(Date.now() / 1000);
-            const expiredKeys = [];
-            let restoredCount = 0;
-            console.log(`[Supabase Auth] 📥 Verificando ${res.rows.length} archivos de sesión en Supabase...`);
+            console.log(`[Supabase Auth] 📥 Restaurando ${res.rows.length} archivos de sesión desde Supabase...`);
             for (const row of res.rows) {
-                const rawKey = String(row.k || '');
-                const safeName = path.basename(rawKey);
+                const safeName = path.basename(String(row.k || ''));
                 if (!safeName) continue;
-                const rawData = typeof row.data === 'string' ? row.data : String(row.data ?? '');
-                if (isExpiredMessageSecretContent(safeName, rawData, nowSec)) {
-                    expiredKeys.push(rawKey);
-                    continue;
-                }
                 const filePath = path.join(authDir, safeName);
-                fs.writeFileSync(filePath, rawData, 'utf-8');
-                syncedFileHashes.set(safeName, sha1Hex(rawData));
-                restoredCount++;
+                fs.writeFileSync(filePath, row.data, 'utf-8');
             }
-            let purgedDb = 0;
-            if (expiredKeys.length > 0) {
-                purgedDb = await deleteSessionKeysBatch(expiredKeys);
-                console.log(`[Supabase Auth] 🧹 Purgados ${purgedDb} message-secret expirados (estados >24h / mensajes >${SESSION_SECRET_RETENTION_DAYS}d).`);
-                addWaLog('session_cleanup', { origin: 'startup', purgedDb, restoredCount });
-            }
-            console.log(`[Supabase Auth] ✅ ${restoredCount} archivos activos restaurados desde la nube.`);
-            addWaLog('session_restored', { count: restoredCount, purged: purgedDb, col: sessionKeyCol });
+            console.log('[Supabase Auth] ✅ Sesión de WhatsApp restaurada con éxito desde la nube.');
+            addWaLog('session_restored', { count: res.rows.length, col: sessionKeyCol });
         } else {
             console.log('[Supabase Auth] No hay sesión previa en Supabase. Esperando primer escaneo de QR.');
         }
@@ -589,7 +470,7 @@ async function restoreSessionFromDB(authDir) {
 
 async function syncAllSessionFilesToDB(authDir) {
     if (!pool) return;
-    if (sessionSyncRunning || sessionCleanupRunning) {
+    if (sessionSyncRunning) {
         sessionSyncPending = true;
         return;
     }
@@ -598,52 +479,31 @@ async function syncAllSessionFilesToDB(authDir) {
         do {
             sessionSyncPending = false;
             if (!fs.existsSync(authDir)) break;
-            const files = await fs.promises.readdir(authDir);
+            const files = fs.readdirSync(authDir);
             let synced = 0;
-            let skipped = 0;
-            let processed = 0;
-            const nowSec = Math.floor(Date.now() / 1000);
             for (const fileName of files) {
                 if (fileName.endsWith('.tmp')) continue;
                 const filePath = path.join(authDir, fileName);
                 let fileData = null;
                 try {
-                    const st = await fs.promises.stat(filePath);
+                    const st = fs.statSync(filePath);
                     if (!st.isFile()) continue;
-                    fileData = await fs.promises.readFile(filePath, 'utf-8');
+                    fileData = fs.readFileSync(filePath, 'utf-8');
                 } catch (fe) {
                     if (fe.code === 'ENOENT') continue;
                     throw fe;
                 }
                 if (fileData !== null) {
-                    if (isExpiredMessageSecretContent(fileName, fileData, nowSec)) {
-                        skipped++;
-                        continue;
-                    }
-                    const digest = sha1Hex(fileData);
-                    if (syncedFileHashes.get(fileName) === digest) {
-                        skipped++;
-                        if (++processed % 250 === 0) {
-                            await new Promise((r) => setImmediate(r));
-                        }
-                        continue;
-                    }
                     await pool.query(`
                         INSERT INTO whatsapp_session ("${sessionKeyCol}", data, updated_at)
                         VALUES ($1, $2, NOW())
                         ON CONFLICT ("${sessionKeyCol}") DO UPDATE SET data = EXCLUDED.data, updated_at = NOW();
                     `, [fileName, fileData]);
-                    syncedFileHashes.set(fileName, digest);
                     synced++;
                 }
-                if (++processed % 150 === 0) {
-                    await new Promise((r) => setImmediate(r));
-                }
             }
-            if (synced > 0) {
-                console.log(`[Supabase Auth] 💾 ${synced} archivos nuevos/actualizados respaldados (${skipped} sin cambios omitidos).`);
-            }
-        } while (sessionSyncPending && !sessionCleanupRunning);
+            console.log(`[Supabase Auth] 💾 ${synced} archivos de sesión respaldados en Supabase.`);
+        } while (sessionSyncPending);
     } catch (e) {
         console.error('[Error syncAllSessionFilesToDB]:', e.message);
         addWaLog('session_sync_error', { error: e.message });
@@ -652,107 +512,10 @@ async function syncAllSessionFilesToDB(authDir) {
     }
 }
 
-async function limpiarCacheSesion(authDir, origen = 'manual', retentionDays = SESSION_SECRET_RETENTION_DAYS) {
-    if (sessionCleanupRunning) {
-        return { ok: false, error: 'Ya hay una limpieza en curso.' };
-    }
-    sessionCleanupRunning = true;
-    try {
-        while (sessionSyncRunning) {
-            await new Promise(r => setTimeout(r, 150));
-        }
-        const nowSec = Math.floor(Date.now() / 1000);
-        const expiredDiskKeys = [];
-        let inspectedDisk = 0;
-        let remainingSecrets = 0;
-
-        if (fs.existsSync(authDir)) {
-            const files = fs.readdirSync(authDir);
-            for (const fileName of files) {
-                if (!fileName.startsWith('message-secret-') || !fileName.endsWith('.json')) continue;
-                inspectedDisk++;
-                const filePath = path.join(authDir, fileName);
-                try {
-                    const st = fs.statSync(filePath);
-                    if (!st.isFile()) continue;
-                    const rawData = fs.readFileSync(filePath, 'utf-8');
-                    if (isExpiredMessageSecretContent(fileName, rawData, nowSec, retentionDays)) {
-                        fs.unlinkSync(filePath);
-                        syncedFileHashes.delete(fileName);
-                        expiredDiskKeys.push(fileName);
-                    } else {
-                        remainingSecrets++;
-                    }
-                } catch (fe) {
-                    if (fe.code !== 'ENOENT') {
-                        console.error(`[Cleanup Error archivo ${fileName}]:`, fe.message);
-                    }
-                }
-            }
-        }
-
-        let purgedDb = 0;
-        if (pool) {
-            if (expiredDiskKeys.length > 0) {
-                purgedDb += await deleteSessionKeysBatch(expiredDiskKeys);
-            }
-            // Barrido en BD por si existieran registros huérfanos no presentes en disco local
-            const dbSecrets = await pool.query(
-                `SELECT "${sessionKeyCol}" AS k, data FROM whatsapp_session WHERE "${sessionKeyCol}" LIKE 'message-secret-%'`
-            );
-            const expiredDbOrphans = [];
-            const diskSet = new Set(expiredDiskKeys);
-            for (const row of (dbSecrets.rows || [])) {
-                const rawKey = String(row.k || '');
-                const safeName = path.basename(rawKey);
-                if (!safeName || diskSet.has(rawKey)) continue;
-                const rawData = typeof row.data === 'string' ? row.data : String(row.data ?? '');
-                if (isExpiredMessageSecretContent(safeName, rawData, nowSec, retentionDays)) {
-                    expiredDbOrphans.push(rawKey);
-                    syncedFileHashes.delete(safeName);
-                }
-            }
-            if (expiredDbOrphans.length > 0) {
-                purgedDb += await deleteSessionKeysBatch(expiredDbOrphans);
-            }
-        }
-
-        const totalFilesRemaining = fs.existsSync(authDir) ? fs.readdirSync(authDir).filter(f => !f.endsWith('.tmp')).length : 0;
-        const summary = {
-            ok: true,
-            origin: origen,
-            retentionDays,
-            inspectedSecrets: inspectedDisk,
-            purgedDisk: expiredDiskKeys.length,
-            purgedDb,
-            remainingSecrets,
-            totalFilesRemaining,
-        };
-        console.log(`[Limpieza Caché Bot (${origen})] Purgados disco=${summary.purgedDisk}, BD=${summary.purgedDb} | message-secret activos=${summary.remainingSecrets} | archivos totales=${summary.totalFilesRemaining}`);
-        addWaLog('session_cleanup', summary);
-        return summary;
-    } catch (e) {
-        console.error('[Error limpiarCacheSesion]:', e.message);
-        addWaLog('session_cleanup_error', { origin: origen, error: e.message });
-        return { ok: false, error: e.message };
-    } finally {
-        sessionCleanupRunning = false;
-        if (sessionSyncPending && pool) {
-            syncAllSessionFilesToDB(authDir).catch(() => {});
-        }
-    }
-}
-
 /**
  * Inicia la conexión de WhatsApp con Baileys v7.
  */
 async function conectarWhatsApp() {
-    if (isConnectingWA) {
-        console.log('[Baileys v7] Conexión ya en curso, omitiendo llamada duplicada.');
-        return;
-    }
-    isConnectingWA = true;
-    try {
     const {
         default: makeWASocketDefault,
         makeWASocket: makeWASocketNamed,
@@ -851,10 +614,6 @@ async function conectarWhatsApp() {
             console.log(`[Aviso] Conexión cerrada (${statusCode} ${errMsg}). Reconectando: ${shouldReconnect}`);
             addWaLog('connection_close', { statusCode, errMsg, shouldReconnect });
 
-            if (isClosingBot) {
-                console.log('[Aviso] Cierre controlado en curso (/api/cerrar-bot), omitiendo reconexión duplicada.');
-                return;
-            }
             if (shouldReconnect) {
                 setTimeout(conectarWhatsApp, 4000);
             } else {
@@ -986,81 +745,74 @@ async function conectarWhatsApp() {
             console.log(`\n📩 [MENSAJE DE ${nombre} (+${remitente})]: "${texto}"`);
 
             try {
-                const respuesta = await consultarBotPython(texto);
+                let respuesta;
+                if (esperandoDatosConsulta.has(from) || (fromAlt && esperandoDatosConsulta.has(fromAlt))) {
+                    esperandoDatosConsulta.delete(from);
+                    if (fromAlt) esperandoDatosConsulta.delete(fromAlt);
+                    respuesta = "✅ *Datos recibidos.*\n\nHemos recibido su información. Nuestro personal está verificando su estudio en el sistema y le atenderá por este mismo medio.\n\n_Gracias por su paciencia._";
+                } else {
+                    respuesta = await consultarBotPython(texto);
+                }
+
                 console.log(`🤖 [RESPUESTA INLE]:\n${respuesta.substring(0, 100)}...\n`);
                 const sentReply = await sock.sendMessage(from, { text: respuesta }, { quoted: msg });
                 storeSentMessage(sentReply);
 
+                if (respuesta.includes("CONSULTA DE RETIRO O ESTATUS DE RESULTADOS")) {
+                    esperandoDatosConsulta.add(from);
+                    if (fromAlt) esperandoDatosConsulta.add(fromAlt);
+                    if (esperandoDatosConsulta.size > 500) {
+                        esperandoDatosConsulta.clear();
+                    }
+                }
+
                 const esAtencionHumana = respuesta.includes("ATENCIÓN PERSONALIZADA") ||
-                                         respuesta.includes("Hemos registrado su solicitud para hablar con nuestro equipo");
+                                         respuesta.includes("Hemos registrado su solicitud para hablar con nuestro equipo") ||
+                                         respuesta.includes("Datos recibidos.");
 
                 if (esAtencionHumana) {
-                    pausarHastaSiguienteDia(from, 'Transferencia a humano');
-                    if (fromAlt) pausarHastaSiguienteDia(fromAlt, 'Transferencia a humano');
+                    pausarHastaSiguienteDia(from, 'Datos recibidos / Atención humana');
+                    if (fromAlt) pausarHastaSiguienteDia(fromAlt, 'Datos recibidos / Atención humana');
                 }
             } catch (err) {
                 console.error('[Error respondiendo mensaje]:', err);
             }
         }
     });
-    } finally {
-        isConnectingWA = false;
-    }
 }
 
-function generarImagenesEstados() {
-    return new Promise((resolve) => {
-        execFile('python3', ['generador_estados.py'], { cwd: __dirname, timeout: 45000 }, (error, stdout, stderr) => {
+/**
+ * Publica los 3 estados oficiales en WhatsApp Status.
+ */
+async function publicarEstadosHoy() {
+    if (connectionStatus !== 'conectado' || !sock) {
+        console.log('[Alerta] No se pueden publicar estados: WhatsApp no está conectado.');
+        return { ok: false, error: "WhatsApp no está vinculado. Escanee el código QR primero." };
+    }
+
+    console.log('\n[PUBLICANDO ESTADOS DE HOY EN WHATSAPP STATUS]...');
+    const estadosDir = path.join(__dirname, 'estados_hoy');
+
+    // 1. Ejecutar el generador de estados en Python para actualizar la tasa BCV
+    const genRes = await new Promise((resolve) => {
+        execFile('python3', ['generador_estados.py'], { cwd: __dirname }, (error, stdout, stderr) => {
             if (error) {
                 console.error('[Error generando estados]:', error.message || error);
                 if (stderr) console.error('[Detalle stderr]:', stderr);
                 resolve({ ok: false, error: error.message });
             } else {
-                console.log((stdout || '').trim());
+                console.log(stdout.trim());
                 resolve({ ok: true });
             }
         });
     });
-}
 
-function leerCaptionEstado(archivo) {
-    if (archivo === '01_TASA_BCV_HOY.png') {
-        try {
-            const tasaPath = path.join(__dirname, 'ultima_tasa_bcv.json');
-            if (fs.existsSync(tasaPath)) {
-                const t = JSON.parse(fs.readFileSync(tasaPath, 'utf8'));
-                if (t && t.usd) {
-                    const usdFmt = Number(t.usd).toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-                    const fv = t.fecha_texto ? ` · ${t.fecha_texto}` : '';
-                    return `Tasa Oficial B.C.V.: ${usdFmt} Bs./USD${fv}. Aceptamos Pago Móvil, Transferencias, Punto de Venta y Efectivo. Diagnóstico Citopatológico INLE, C.A.`;
-                }
-            }
-        } catch (e) {}
-    }
-    return CAPTIONS[archivo] || 'Diagnóstico Citopatológico INLE, C.A.';
-}
-
-/**
- * Genera los 3 estados del día y los envía por chat directo al número propio ("Tú")
- * y a los destinatarios configurados (por defecto 04249175106) para reenviar a Mi Estado.
- */
-async function publicarEstadosHoy(origen = 'manual') {
-    if (connectionStatus !== 'conectado' || !sock) {
-        console.log('[Alerta] No se pueden enviar estados: WhatsApp no está conectado.');
-        addWaLog('estados_rejected_offline', { origin: origen, status: connectionStatus });
-        return { ok: false, error: "WhatsApp no está vinculado. Escanee el código QR primero." };
-    }
-
-    console.log(`\n[ENVIANDO ESTADOS DE HOY POR CHAT (${origen})]...`);
-    const estadosDir = path.join(__dirname, 'estados_hoy');
-
-    const genRes = await generarImagenesEstados();
     if (!genRes.ok) {
-        addWaLog('estados_gen_error', { origin: origen, error: genRes.error });
         return { ok: false, error: "Error al generar las imágenes de estados. Revise los registros del servidor." };
     }
 
     if (!fs.existsSync(estadosDir)) {
+        console.log('[Error] No existe la carpeta estados_hoy.');
         return { ok: false, error: "No existe la carpeta con las imágenes de estados." };
     }
 
@@ -1069,118 +821,50 @@ async function publicarEstadosHoy(origen = 'manual') {
         return { ok: false, error: "No se encontraron imágenes en la carpeta de estados." };
     }
 
-    // Construir lista de destinatarios únicos: chat propio + números en ESTADOS_DESTINATARIOS
-    const targetMap = new Map();
+    // Preparar lista de destinatarios (en Baileys v7 multi-device se requiere statusJidList con JIDs @s.whatsapp.net)
     const myJid = sock.user?.id ? normalizeAnyJid(sock.user.id) : null;
-    const myPhone = myJid ? myJid.split('@')[0].replace(/\D/g, '') : '';
-    if (SEND_ESTADOS_TO_SELF && myJid && myJid.endsWith('@s.whatsapp.net')) {
-        targetMap.set(myPhone || myJid, {
-            jid: myJid,
-            phone: myPhone,
-            label: 'Chat propio ("Tú")',
-            isSelf: true,
-        });
+    const recipients = Array.from(knownContacts).filter(j => typeof j === 'string' && j.endsWith('@s.whatsapp.net'));
+    if (myJid && myJid.endsWith('@s.whatsapp.net') && !recipients.includes(myJid)) {
+        recipients.push(myJid);
     }
-
-    const extraTels = DEFAULT_ESTADOS_RECIPIENTS.split(',').map(s => s.trim()).filter(Boolean);
-    for (const tel of extraTels) {
-        const normPhone = normalizarNumeroVE(tel);
-        if (!normPhone || normPhone.length < 10) continue;
-        if (targetMap.has(normPhone)) continue;
-        const resolved = await resolverJidWhatsApp(normPhone);
-        if (resolved.exists && resolved.jid) {
-            targetMap.set(normPhone, {
-                jid: resolved.jid,
-                phone: normPhone,
-                label: `+${normPhone}`,
-                isSelf: false,
-            });
-        } else {
-            addWaLog('estados_target_not_on_wa', { origin: origen, phone: maskPhone(normPhone) });
-        }
+    if (recipients.length === 0) {
+        return { ok: false, error: "No hay destinatarios válidos (@s.whatsapp.net) para publicar estados." };
     }
+    const sendOptions = { statusJidList: recipients };
 
-    const targets = Array.from(targetMap.values());
-    if (targets.length === 0) {
-        addWaLog('estados_no_targets', { origin: origen });
-        return { ok: false, error: "No hay destinatarios válidos configurados para recibir los estados." };
-    }
-
-    let enviosOk = 0;
-    let chatsExitosos = 0;
+    let subidos = 0;
     let lastError = null;
-    const detalleChats = [];
+    for (const archivo of archivos) {
+        const rutaImg = path.join(estadosDir, archivo);
+        const caption = CAPTIONS[archivo] || "Diagnóstico Citopatológico INLE, C.A.";
+        console.log(` -> Subiendo estado: ${archivo}... (Audiencia: ${recipients.length} contactos)`);
 
-    for (const target of targets) {
-        let enviadosEnChat = 0;
-        for (const archivo of archivos) {
-            const rutaImg = path.join(estadosDir, archivo);
-            const caption = leerCaptionEstado(archivo);
-            try {
-                const buffer = fs.readFileSync(rutaImg);
-                const sentImg = await sock.sendMessage(target.jid, {
-                    image: buffer,
-                    caption: caption,
-                });
-                storeSentMessage(sentImg);
-                enviosOk++;
-                enviadosEnChat++;
-                addWaLog('estados_chat_ok', {
-                    origin: origen,
-                    target: maskPhone(target.phone),
-                    isSelf: target.isSelf,
-                    fileName: archivo,
-                    msgId: sentImg?.key?.id || '',
-                });
-                await new Promise(r => setTimeout(r, 1200));
-            } catch (e) {
-                lastError = e?.message || String(e);
-                console.error(`    [Error enviando ${archivo} a ${target.label}]:`, lastError);
-                addWaLog('estados_chat_error', {
-                    origin: origen,
-                    target: maskPhone(target.phone),
-                    fileName: archivo,
-                    error: lastError,
-                });
-            }
+        try {
+            const buffer = fs.readFileSync(rutaImg);
+            await sock.sendMessage('status@broadcast', {
+                image: buffer,
+                caption: caption
+            }, sendOptions);
+            subidos++;
+            console.log(`    [OK] Estado '${archivo}' publicado exitosamente.`);
+            await new Promise(r => setTimeout(r, 2000));
+        } catch (e) {
+            lastError = e?.message || String(e);
+            console.error(`    [Error subiendo ${archivo}]:`, lastError);
         }
-        if (enviadosEnChat > 0) {
-            chatsExitosos++;
-        }
-        detalleChats.push(`${target.label}: ${enviadosEnChat}/${archivos.length}`);
     }
 
-    console.log(`[FIN ESTADOS (${origen})] Chats ${chatsExitosos}/${targets.length} | Imágenes enviadas: ${enviosOk}\n`);
-    return {
-        ok: enviosOk > 0,
-        subidos: enviosOk,
-        chatsExitosos,
-        totalChats: targets.length,
-        totalImagenes: archivos.length,
-        detalle: detalleChats.join(' · '),
-        error: enviosOk === 0 ? (lastError || "No se pudo enviar ningún estado.") : undefined,
-    };
+    console.log(`[FIN] Proceso completado. Subidos ${subidos}/${archivos.length} estados.\n`);
+    return { ok: subidos > 0, subidos, total: archivos.length, error: subidos === 0 ? (lastError || "No se pudo subir ningún estado.") : undefined };
 }
 
-// Programador Cron: Todos los días a las 5:00 PM (17:00 hora oficial Venezuela)
-function iniciarCronsBot() {
-    cron.schedule('0 17 * * *', () => {
-        console.log('\n[17:00 VE DETECTADO] Enviando estados diarios al chat propio y 04249175106...');
-        publicarEstadosHoy('cron_5pm');
-    }, {
-        timezone: "America/Caracas"
-    });
-
-    // Limpieza automática semanal: todos los domingos a las 3:00 AM (VE) purga caché expirado sin cerrar sesión
-    cron.schedule('0 3 * * 0', () => {
-        console.log('\n[DOMINGO 3:00 AM VE] Ejecutando limpieza automática semanal de caché de sesión...');
-        limpiarCacheSesion(path.join(__dirname, 'auth_info_baileys'), 'cron_semanal').catch((e) => {
-            console.error('[Error cron limpieza semanal]:', e.message);
-        });
-    }, {
-        timezone: "America/Caracas"
-    });
-}
+// Programador Cron: Todos los días a las 00:00 (Medianoche hora Venezuela)
+cron.schedule('0 0 * * *', () => {
+    console.log('\n[00:00 DETECTADO] Iniciando ciclo automático diario de estados...');
+    publicarEstadosHoy();
+}, {
+    timezone: "America/Caracas"
+});
 
 // ==============================================================================
 // RUTAS Y PANEL WEB (Accesible en /whatsapp)
@@ -1191,12 +875,6 @@ app.get(['/api/ping', '/whatsapp/api/ping'], (req, res) => {
 });
 
 app.get(['/', '/whatsapp'], async (req, res) => {
-    // Seguridad: si se accede directo al dominio del bot sin pasar por el proxy autenticado de TORK,
-    // redirigir al panel seguro /whatsapp dentro de TORK (evita exponer QR, teléfono o tokens).
-    if (!hasValidApiAuth(req)) {
-        return res.redirect(302, TORK_PANEL_URL);
-    }
-
     let qrImageHtml = '';
 
     if (connectionStatus === 'esperando_qr' && lastQR) {
@@ -1221,24 +899,12 @@ app.get(['/', '/whatsapp'], async (req, res) => {
                 <div class="mt-4 inline-block bg-white px-4 py-2 rounded-full border border-emerald-300 text-xs font-bold text-emerald-800">
                     Número en línea: +${connectedPhone}
                 </div>
-                <p class="text-[11px] text-emerald-800/80 mt-3 font-medium">
-                    Envío automático diario a las <strong>5:00 PM (VE)</strong> al chat propio ("Tú") y al <strong>0424-9175106</strong> para reenviar a Mi Estado.
-                </p>
-                <p class="text-[10px] text-emerald-800/70 mt-1">
-                    🧹 Limpieza automática de caché expirado cada <strong>domingo 3:00 AM (VE)</strong> (conserva su sesión activa).
-                </p>
             </div>
-            <div class="mt-6 flex flex-col sm:flex-row flex-wrap items-center justify-center gap-3">
-                <button onclick="publicarEstadosAhora()" class="w-full sm:w-auto px-5 py-3 bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white font-bold text-sm rounded-xl shadow-lg transition-all flex items-center justify-center gap-2">
-                    📲 Enviar 3 Estados al Chat Propio y 04249175106
+            <div class="mt-6 flex flex-col sm:flex-row items-center justify-center gap-3">
+                <button onclick="publicarEstadosAhora()" class="w-full sm:w-auto px-6 py-3 bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white font-bold text-sm rounded-xl shadow-lg transition-all flex items-center justify-center gap-2">
+                    📲 Publicar los 3 Estados en WhatsApp Ahora
                 </button>
-                <a href="/whatsapp/api/descargar-estados" download="INLE_Estados_Hoy.zip" class="w-full sm:w-auto px-5 py-3 bg-sky-600 hover:bg-sky-500 active:scale-95 text-white font-bold text-sm rounded-xl shadow-lg transition-all flex items-center justify-center gap-2">
-                    ⬇️ Descargar 3 Imágenes (.zip)
-                </a>
-                <button onclick="limpiarCacheAhora()" class="w-full sm:w-auto px-4 py-3 bg-amber-600 hover:bg-amber-500 active:scale-95 text-white font-bold text-xs rounded-xl shadow-lg transition-all flex items-center justify-center gap-2" title="Elimina secretos de estados y mensajes viejos (>14 días) sin cerrar WhatsApp">
-                    🧹 Limpiar Caché Ahora
-                </button>
-                <button onclick="cerrarBotAhora()" class="w-full sm:w-auto px-5 py-3 bg-rose-600 hover:bg-rose-500 active:scale-95 text-white font-bold text-sm rounded-xl shadow-lg transition-all flex items-center justify-center gap-2">
+                <button onclick="cerrarBotAhora()" class="w-full sm:w-auto px-6 py-3 bg-rose-600 hover:bg-rose-500 active:scale-95 text-white font-bold text-sm rounded-xl shadow-lg transition-all flex items-center justify-center gap-2">
                     🔴 Cerrar Bot / Desconectar
                 </button>
             </div>
@@ -1272,11 +938,6 @@ app.get(['/', '/whatsapp'], async (req, res) => {
             </div>
 
             <div id="status-msg" class="text-xs text-slate-400 min-h-[1.5rem] mt-3"></div>
-            <div class="mt-5 pt-4 border-t border-slate-700/70">
-                <a href="/" class="inline-flex items-center gap-2 text-xs font-semibold text-emerald-300 hover:text-emerald-200 underline underline-offset-4">
-                    &larr; Volver al Sistema Médico TORK INLE
-                </a>
-            </div>
         </div>
 
         <script>
@@ -1284,21 +945,26 @@ app.get(['/', '/whatsapp'], async (req, res) => {
                 return '/whatsapp' + endpoint;
             }
 
+            function getAuthHeaders() {
+                const token = sessionStorage.getItem('wa_api_token') || ${JSON.stringify(API_TOKEN)};
+                return token ? { 'Authorization': 'Bearer ' + token } : {};
+            }
+
             async function fetchWithAuth(endpoint, options = {}) {
-                const headers = {
-                    'Content-Type': 'application/json',
-                    ...(options.headers || {})
-                };
-                const res = await fetch(getApiUrl(endpoint), {
-                    body: options.body || '{}',
-                    ...options,
-                    headers
-                });
+                let headers = { ...(options.headers || {}), ...getAuthHeaders() };
+                let res = await fetch(getApiUrl(endpoint), { ...options, headers });
+                if (res.status === 404) {
+                    res = await fetch(endpoint, { ...options, headers });
+                }
                 if (res.status === 401) {
-                    const msg = document.getElementById('status-msg');
-                    if (msg) {
-                        msg.innerText = '⚠️ Su sesión de TORK expiró. Vuelva a TORK e inicie sesión nuevamente.';
-                        msg.className = 'text-xs text-amber-400 mt-3 font-semibold';
+                    const token = prompt('Ingrese el token de seguridad (WHATSAPP_API_TOKEN):');
+                    if (token) {
+                        sessionStorage.setItem('wa_api_token', token.trim());
+                        headers = { ...(options.headers || {}), 'Authorization': 'Bearer ' + token.trim() };
+                        res = await fetch(getApiUrl(endpoint), { ...options, headers });
+                        if (res.status === 404) {
+                            res = await fetch(endpoint, { ...options, headers });
+                        }
                     }
                 }
                 return res;
@@ -1306,7 +972,7 @@ app.get(['/', '/whatsapp'], async (req, res) => {
 
             async function publicarEstadosAhora() {
                 const msg = document.getElementById('status-msg');
-                msg.innerText = '⏳ Generando tasa BCV y enviando los 3 estados al chat propio y 04249175106...';
+                msg.innerText = '⏳ Consultando tasa BCV y subiendo los 3 estados a WhatsApp...';
                 msg.className = 'text-xs text-emerald-300 mt-3 font-semibold animate-pulse';
                 try {
                     const res = await fetchWithAuth('/api/publicar-estados', { method: 'POST' });
@@ -1315,27 +981,7 @@ app.get(['/', '/whatsapp'], async (req, res) => {
                         msg.innerText = '✅ ' + data.mensaje;
                         msg.className = 'text-xs text-emerald-400 mt-3 font-semibold';
                     } else {
-                        msg.innerText = '⚠️ ' + (data.mensaje || 'No se pudieron enviar.');
-                        msg.className = 'text-xs text-amber-400 mt-3 font-semibold';
-                    }
-                } catch(e) {
-                    msg.innerText = '⚠️ Error comunicando con el servidor en la nube.';
-                    msg.className = 'text-xs text-rose-400 mt-3 font-semibold';
-                }
-            }
-
-            async function limpiarCacheAhora() {
-                const msg = document.getElementById('status-msg');
-                msg.innerText = '⏳ Purgando claves expiradas de mensajes/estados en disco y Supabase...';
-                msg.className = 'text-xs text-amber-300 mt-3 font-semibold animate-pulse';
-                try {
-                    const res = await fetchWithAuth('/api/limpiar-sesion', { method: 'POST' });
-                    const data = await res.json();
-                    if (data.ok) {
-                        msg.innerText = '✅ ' + data.mensaje;
-                        msg.className = 'text-xs text-emerald-400 mt-3 font-semibold';
-                    } else {
-                        msg.innerText = '⚠️ ' + (data.error || data.mensaje || 'No se pudo limpiar caché.');
+                        msg.innerText = '⚠️ ' + (data.mensaje || 'No se pudieron publicar.');
                         msg.className = 'text-xs text-amber-400 mt-3 font-semibold';
                     }
                 } catch(e) {
@@ -1374,74 +1020,22 @@ app.get(['/', '/whatsapp'], async (req, res) => {
     res.send(html);
 });
 
-// Endpoint para generar y enviar estados al chat propio y destinatarios configurados
+// Endpoint para publicar estados
 app.post(['/api/publicar-estados', '/whatsapp/api/publicar-estados'], requireApiAuth, async (req, res) => {
     try {
-        const resultado = await publicarEstadosHoy('manual');
+        const resultado = await publicarEstadosHoy();
         if (resultado.ok) {
-            res.json({
-                ok: true,
-                ...resultado,
-                mensaje: `¡Estados enviados a ${resultado.chatsExitosos}/${resultado.totalChats} chats (${resultado.detalle})! Ya pueden reenviarlos a Mi Estado.`,
-            });
+            res.json({ ok: true, mensaje: `¡Los ${resultado.subidos} estados se publicaron exitosamente en WhatsApp!` });
         } else {
-            res.json({ ok: false, mensaje: resultado.error || "No se pudieron enviar los estados." });
+            res.json({ ok: false, mensaje: resultado.error || "No se pudieron publicar los estados." });
         }
     } catch (e) {
         res.status(500).json({ ok: false, mensaje: e.toString() });
     }
 });
 
-// Endpoint para descargar los 3 estados minimalistas actualizados en un ZIP
-app.get(['/api/descargar-estados', '/whatsapp/api/descargar-estados'], requireApiAuth, async (req, res) => {
-    const os = require('os');
-    const tmpZip = path.join(os.tmpdir(), `INLE_Estados_${Date.now()}.zip`);
-    try {
-        const genRes = await generarImagenesEstados();
-        if (!genRes.ok) {
-            return res.status(500).json({ ok: false, error: 'Error generando imágenes de estados.' });
-        }
-        await new Promise((resolve, reject) => {
-            const pyCode = [
-                'import os, sys, zipfile',
-                'd = os.path.join(os.getcwd(), "estados_hoy")',
-                'zp = sys.argv[1]',
-                'with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as zf:',
-                '    [zf.write(os.path.join(d, fn), fn) for fn in sorted(os.listdir(d)) if fn.endswith(".png")]',
-            ].join('\n');
-            execFile('python3', ['-c', pyCode, tmpZip], { cwd: __dirname, timeout: 20000 }, (err) => {
-                if (err) reject(err);
-                else resolve();
-            });
-        });
-        const zipBuf = fs.readFileSync(tmpZip);
-        try { fs.unlinkSync(tmpZip); } catch (e) {}
-        res.setHeader('Content-Type', 'application/zip');
-        res.setHeader('Content-Disposition', 'attachment; filename="INLE_Estados_Hoy.zip"');
-        res.setHeader('Content-Length', String(zipBuf.length));
-        res.send(zipBuf);
-    } catch (e) {
-        try { if (fs.existsSync(tmpZip)) fs.unlinkSync(tmpZip); } catch (err2) {}
-        res.status(500).json({ ok: false, error: e.message });
-    }
-});
-
-// Endpoint para limpiar caché expirado de sesión WhatsApp sin cerrar sesión
-app.post(['/api/limpiar-sesion', '/whatsapp/api/limpiar-sesion'], requireApiAuth, async (req, res) => {
-    const authDir = path.join(__dirname, 'auth_info_baileys');
-    const summary = await limpiarCacheSesion(authDir, 'manual');
-    if (summary.ok) {
-        return res.json({
-            ...summary,
-            mensaje: `Limpieza completada: ${summary.purgedDb} registros expirados eliminados de Supabase y ${summary.purgedDisk} de disco (${summary.remainingSecrets} claves recientes activas).`
-        });
-    }
-    res.status(500).json(summary);
-});
-
 // Endpoint para cerrar sesión y desconectar el bot
 app.post(['/api/cerrar-bot', '/whatsapp/api/cerrar-bot', '/api/desconectar'], requireApiAuth, async (req, res) => {
-    isClosingBot = true;
     try {
         console.log('\n[SOLICITUD DE USUARIO] Cerrando bot y sesión de WhatsApp...');
         connectionStatus = 'desconectado';
@@ -1469,13 +1063,11 @@ app.post(['/api/cerrar-bot', '/whatsapp/api/cerrar-bot', '/api/desconectar'], re
         await clearSessionFromDB();
 
         setTimeout(() => {
-            isClosingBot = false;
             conectarWhatsApp();
         }, 1500);
 
         res.json({ ok: true, mensaje: "Sesión cerrada correctamente. El bot se ha desconectado." });
     } catch (e) {
-        isClosingBot = false;
         console.error('[Error al cerrar bot]:', e);
         res.status(500).json({ ok: false, mensaje: e.message });
     }
@@ -1592,7 +1184,7 @@ app.post(['/api/enviar-mensaje', '/whatsapp/api/enviar-mensaje'], requireApiAuth
             return res.status(400).json({ ok: false, error: `El número +${waNumber} no tiene WhatsApp activo.` });
         }
 
-        // Los mensajes enviados explícitamente desde TORK (/api/enviar-mensaje) son notificaciones oficiales
+        // Los mensajes enviados explícitamente desde SIAP (/api/enviar-mensaje) son notificaciones oficiales
         // del sistema y NO deben ser bloqueados por la pausa del chatbot conversacional.
         if (req.body?.respetarPausa === true && (estaEnPausa(jid) || estaEnPausa(waNumber))) {
             addWaLog('msg_silenced', { phone: maskPhone(waNumber) });
@@ -1653,8 +1245,7 @@ app.post(['/api/pausar-bot', '/whatsapp/api/pausar-bot'], requireApiAuth, (req, 
         return res.status(400).json({ ok: false, error: "Indique el número de teléfono." });
     }
     const h = horas ? parseInt(horas) : 24;
-    const normTel = normalizarNumeroVE(telefono) || telefono;
-    pausarBot(normTel, h);
+    pausarBot(telefono, h);
     res.json({ ok: true, mensaje: `Bot silenciado para ${telefono} por ${h} horas (atención humana).` });
 });
 
@@ -1664,28 +1255,14 @@ app.post(['/api/despausar-bot', '/whatsapp/api/despausar-bot'], requireApiAuth, 
     if (!telefono) {
         return res.status(400).json({ ok: false, error: "Indique el número de teléfono." });
     }
-    const normTel = normalizarNumeroVE(telefono) || telefono;
-    despausarBot(normTel);
-    if (normTel !== telefono) despausarBot(telefono);
+    despausarBot(telefono);
     res.json({ ok: true, mensaje: `Bot reactivado exitosamente para ${telefono}.` });
 });
 
-if (require.main === module) {
-    iniciarCronsBot();
-    app.listen(PORT, () => {
-        console.log(`\n=============================================================`);
-        console.log(` SERVIDOR WHATSAPP INLE ESCUCHANDO EN PUERTO ${PORT}`);
-        console.log(` Panel web: http://localhost:${PORT}`);
-        console.log(`=============================================================\n`);
-        conectarWhatsApp();
-    });
-}
-
-module.exports = {
-    isExpiredMessageSecretContent,
-    limpiarCacheSesion,
-    restoreSessionFromDB,
-    syncAllSessionFilesToDB,
-    sha1Hex,
-    _setPoolForTest: (p, keyCol = 'key') => { pool = p; sessionKeyCol = keyCol; },
-};
+app.listen(PORT, () => {
+    console.log(`\n=============================================================`);
+    console.log(` SERVIDOR WHATSAPP INLE ESCUCHANDO EN PUERTO ${PORT}`);
+    console.log(` Panel web: http://localhost:${PORT}`);
+    console.log(`=============================================================\n`);
+    conectarWhatsApp();
+});
