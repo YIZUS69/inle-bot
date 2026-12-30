@@ -682,12 +682,26 @@ async function conectarWhatsApp() {
         if (type !== 'notify') return;
 
         for (const msg of messages) {
-            if (!msg.message || msg.key.fromMe) continue;
+            if (!msg.message) continue;
 
             const from = msg.key.remoteJid;
             const fromAlt = msg.key.remoteJidAlt || msg.key.senderPn || '';
             const replyTarget = fromAlt && fromAlt.endsWith('@s.whatsapp.net') ? fromAlt : from;
             if (!from || from.endsWith('@g.us') || from.includes('broadcast')) continue;
+
+            // Si el mensaje lo envió un humano desde el celular o WhatsApp Web (no está en sentMessagesCache),
+            // silenciar el bot automáticamente hasta mañana para ese paciente.
+            if (msg.key.fromMe) {
+                const msgId = msg.key.id || '';
+                if (!sentMessagesCache.has(msgId)) {
+                    if (!estaEnPausa(from)) {
+                        console.log(`👩‍⚕️ [RESPUESTA HUMANA A +${replyTarget.split('@')[0]}] Bot silenciado hasta mañana para no interrumpir.`);
+                        pausarHastaSiguienteDia(from, 'Respuesta manual del personal');
+                        if (fromAlt) pausarHastaSiguienteDia(fromAlt, 'Respuesta manual del personal');
+                    }
+                }
+                continue;
+            }
 
             guardarContacto(from);
             if (fromAlt) guardarContacto(fromAlt);
@@ -768,7 +782,8 @@ async function conectarWhatsApp() {
 
                 const esAtencionHumana = respuesta.includes("ATENCIÓN PERSONALIZADA") ||
                                          respuesta.includes("Hemos registrado su solicitud para hablar con nuestro equipo") ||
-                                         respuesta.includes("Datos recibidos.");
+                                         respuesta.includes("Datos recibidos.") ||
+                                         respuesta.includes("Mensaje recibido.");
 
                 if (esAtencionHumana) {
                     pausarHastaSiguienteDia(from, 'Datos recibidos / Atención humana');
