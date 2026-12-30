@@ -99,14 +99,30 @@ def _normalizar_fecha_valor_bcv(raw_text, fallback_texto):
 
 
 def _fetch_text_quick(url, timeout_sec=10):
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
     req = urllib.request.Request(
         url,
         headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
     )
-    with urllib.request.urlopen(req, timeout=timeout_sec, context=ctx) as resp:
+    ctx_strict = ssl.create_default_context()
+    try:
+        resp_ctx = urllib.request.urlopen(req, timeout=timeout_sec, context=ctx_strict)
+    except urllib.error.URLError as e:
+        if isinstance(getattr(e, "reason", None), ssl.SSLCertVerificationError) and "bcv.org.ve" in url:
+            ctx_relaxed = ssl.create_default_context()
+            ctx_relaxed.check_hostname = False
+            ctx_relaxed.verify_mode = ssl.CERT_NONE
+            resp_ctx = urllib.request.urlopen(req, timeout=timeout_sec, context=ctx_relaxed)
+        else:
+            raise
+    except ssl.SSLCertVerificationError:
+        if "bcv.org.ve" in url:
+            ctx_relaxed = ssl.create_default_context()
+            ctx_relaxed.check_hostname = False
+            ctx_relaxed.verify_mode = ssl.CERT_NONE
+            resp_ctx = urllib.request.urlopen(req, timeout=timeout_sec, context=ctx_relaxed)
+        else:
+            raise
+    with resp_ctx as resp:
         chunks = []
         deadline = datetime.datetime.now().timestamp() + timeout_sec
         while datetime.datetime.now().timestamp() < deadline:
@@ -261,7 +277,7 @@ def dibujar_pie_minimalista(draw, y_top=1510):
     )
     draw.text(
         (540, y_top + 60),
-        "(0426) 960.18.58  ·  (0291) 317.97.30",
+        "(0426) 960.18.58",
         fill=COLOR_INK,
         font=get_font(28, bold=True),
         anchor="mt",

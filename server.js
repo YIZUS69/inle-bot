@@ -78,6 +78,9 @@ if (DB_URL) {
             connectionString: DB_URL,
             ssl: { rejectUnauthorized: false }
         });
+        pool.on('error', (err) => {
+            console.error('[PostgreSQL Pool Error]:', err.message || err);
+        });
         console.log('[PostgreSQL] Conexión configurada con Supabase.');
     } catch (err) {
         console.error('[PostgreSQL Error]:', err.message);
@@ -98,6 +101,19 @@ app.use((req, res, next) => {
     next();
 });
 
+// Bloquear payloads sin autenticación antes de asignar buffers de 50 MB en memoria
+app.use((req, res, next) => {
+    if (['POST', 'PUT', 'PATCH'].includes(req.method)) {
+        if (!API_TOKEN) {
+            return res.status(503).json({ ok: false, error: 'WHATSAPP_API_TOKEN no configurado en el servidor.' });
+        }
+        if (!hasValidApiAuth(req)) {
+            return res.status(401).json({ ok: false, error: 'No autorizado. Token inválido o faltante.' });
+        }
+    }
+    next();
+});
+
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
@@ -106,6 +122,8 @@ let lastQR = null;
 let connectionStatus = 'desconectado'; // 'desconectado', 'esperando_qr', 'conectado'
 let connectedPhone = '';
 let waNormalizedHelper = null;
+let isConnectingWA = false;
+let isClosingBot = false;
 
 // Cache de mensajes enviados para responder solicitudes retry-receipt de Signal/Baileys
 const sentMessagesCache = new Map();
@@ -176,15 +194,23 @@ function normalizeAnyJid(jid) {
     return `${userPart}@${domainPart}`;
 }
 
+let contactsFlushTimer = null;
+function scheduleContactsFlush() {
+    if (contactsFlushTimer) return;
+    contactsFlushTimer = setTimeout(() => {
+        contactsFlushTimer = null;
+        const payload = JSON.stringify(Array.from(knownContacts), null, 2);
+        fs.promises.writeFile(contactsPath, payload, 'utf8').catch(() => {});
+    }, 1500);
+}
+
 function guardarContacto(jid) {
     if (!jid || jid.includes('@g.us') || jid.includes('broadcast')) return;
     const cleanJid = normalizeAnyJid(jid);
     if (!cleanJid.endsWith('@s.whatsapp.net')) return;
     if (!knownContacts.has(cleanJid)) {
         knownContacts.add(cleanJid);
-        try {
-            fs.writeFileSync(contactsPath, JSON.stringify(Array.from(knownContacts), null, 2), 'utf8');
-        } catch (e) {}
+        scheduleContactsFlush();
     }
 }
 
@@ -227,16 +253,23 @@ function guardarPausas() {
 
 function estaEnPausa(jid) {
     if (!jid) return false;
-    const cleanId = jid.split(':')[0].replace(/[^0-9]/g, '');
-    const expira = pausasBot[cleanId];
-    if (!expira) return false;
-    if (Date.now() > expira) {
-        delete pausasBot[cleanId];
-        guardarPausas();
-        deletePauseFromDB(cleanId).catch(() => {});
-        return false;
+    const rawDigits = String(jid).split(':')[0].replace(/[^0-9]/g, '');
+    const normDigits = normalizarNumeroVE(rawDigits);
+    const candidates = rawDigits && normDigits && normDigits !== rawDigits ? [rawDigits, normDigits] : [rawDigits];
+    const now = Date.now();
+    for (const key of candidates) {
+        if (!key) continue;
+        const expira = pausasBot[key];
+        if (!expira) continue;
+        if (now > expira) {
+            delete pausasBot[key];
+            guardarPausas();
+            deletePauseFromDB(key).catch(() => {});
+            continue;
+        }
+        return true;
     }
-    return true;
+    return false;
 }
 
 function obtenerMedianocheSiguienteCaracas() {
@@ -306,15 +339,17 @@ function consultarBotPython(texto) {
     return new Promise((resolve) => {
         let resuelto = false;
 
+        let py = null;
         const temporizador = setTimeout(() => {
             if (!resuelto) {
                 resuelto = true;
+                try { if (py && !py.killed) py.kill('SIGKILL'); } catch (e) {}
                 resolve("Estimado paciente, en breve un especialista de *Diagnóstico Citopatológico INLE, C.A.* se pondrá en contacto con usted.");
             }
         }, 4000);
 
         try {
-            const py = spawn('python3', [
+            py = spawn('python3', [
                 '-c',
                 `import bot_motor, sys; sys.stdout.reconfigure(encoding='utf-8'); print(bot_motor.responder_mensaje(sys.stdin.read()))`
             ], { cwd: __dirname });
@@ -563,18 +598,19 @@ async function syncAllSessionFilesToDB(authDir) {
         do {
             sessionSyncPending = false;
             if (!fs.existsSync(authDir)) break;
-            const files = fs.readdirSync(authDir);
+            const files = await fs.promises.readdir(authDir);
             let synced = 0;
             let skipped = 0;
+            let processed = 0;
             const nowSec = Math.floor(Date.now() / 1000);
             for (const fileName of files) {
                 if (fileName.endsWith('.tmp')) continue;
                 const filePath = path.join(authDir, fileName);
                 let fileData = null;
                 try {
-                    const st = fs.statSync(filePath);
+                    const st = await fs.promises.stat(filePath);
                     if (!st.isFile()) continue;
-                    fileData = fs.readFileSync(filePath, 'utf-8');
+                    fileData = await fs.promises.readFile(filePath, 'utf-8');
                 } catch (fe) {
                     if (fe.code === 'ENOENT') continue;
                     throw fe;
@@ -587,6 +623,9 @@ async function syncAllSessionFilesToDB(authDir) {
                     const digest = sha1Hex(fileData);
                     if (syncedFileHashes.get(fileName) === digest) {
                         skipped++;
+                        if (++processed % 250 === 0) {
+                            await new Promise((r) => setImmediate(r));
+                        }
                         continue;
                     }
                     await pool.query(`
@@ -596,6 +635,9 @@ async function syncAllSessionFilesToDB(authDir) {
                     `, [fileName, fileData]);
                     syncedFileHashes.set(fileName, digest);
                     synced++;
+                }
+                if (++processed % 150 === 0) {
+                    await new Promise((r) => setImmediate(r));
                 }
             }
             if (synced > 0) {
@@ -705,6 +747,12 @@ async function limpiarCacheSesion(authDir, origen = 'manual', retentionDays = SE
  * Inicia la conexión de WhatsApp con Baileys v7.
  */
 async function conectarWhatsApp() {
+    if (isConnectingWA) {
+        console.log('[Baileys v7] Conexión ya en curso, omitiendo llamada duplicada.');
+        return;
+    }
+    isConnectingWA = true;
+    try {
     const {
         default: makeWASocketDefault,
         makeWASocket: makeWASocketNamed,
@@ -803,6 +851,10 @@ async function conectarWhatsApp() {
             console.log(`[Aviso] Conexión cerrada (${statusCode} ${errMsg}). Reconectando: ${shouldReconnect}`);
             addWaLog('connection_close', { statusCode, errMsg, shouldReconnect });
 
+            if (isClosingBot) {
+                console.log('[Aviso] Cierre controlado en curso (/api/cerrar-bot), omitiendo reconexión duplicada.');
+                return;
+            }
             if (shouldReconnect) {
                 setTimeout(conectarWhatsApp, 4000);
             } else {
@@ -951,6 +1003,9 @@ async function conectarWhatsApp() {
             }
         }
     });
+    } finally {
+        isConnectingWA = false;
+    }
 }
 
 function generarImagenesEstados() {
@@ -1386,6 +1441,7 @@ app.post(['/api/limpiar-sesion', '/whatsapp/api/limpiar-sesion'], requireApiAuth
 
 // Endpoint para cerrar sesión y desconectar el bot
 app.post(['/api/cerrar-bot', '/whatsapp/api/cerrar-bot', '/api/desconectar'], requireApiAuth, async (req, res) => {
+    isClosingBot = true;
     try {
         console.log('\n[SOLICITUD DE USUARIO] Cerrando bot y sesión de WhatsApp...');
         connectionStatus = 'desconectado';
@@ -1413,11 +1469,13 @@ app.post(['/api/cerrar-bot', '/whatsapp/api/cerrar-bot', '/api/desconectar'], re
         await clearSessionFromDB();
 
         setTimeout(() => {
+            isClosingBot = false;
             conectarWhatsApp();
         }, 1500);
 
         res.json({ ok: true, mensaje: "Sesión cerrada correctamente. El bot se ha desconectado." });
     } catch (e) {
+        isClosingBot = false;
         console.error('[Error al cerrar bot]:', e);
         res.status(500).json({ ok: false, mensaje: e.message });
     }
@@ -1595,7 +1653,8 @@ app.post(['/api/pausar-bot', '/whatsapp/api/pausar-bot'], requireApiAuth, (req, 
         return res.status(400).json({ ok: false, error: "Indique el número de teléfono." });
     }
     const h = horas ? parseInt(horas) : 24;
-    pausarBot(telefono, h);
+    const normTel = normalizarNumeroVE(telefono) || telefono;
+    pausarBot(normTel, h);
     res.json({ ok: true, mensaje: `Bot silenciado para ${telefono} por ${h} horas (atención humana).` });
 });
 
@@ -1605,7 +1664,9 @@ app.post(['/api/despausar-bot', '/whatsapp/api/despausar-bot'], requireApiAuth, 
     if (!telefono) {
         return res.status(400).json({ ok: false, error: "Indique el número de teléfono." });
     }
-    despausarBot(telefono);
+    const normTel = normalizarNumeroVE(telefono) || telefono;
+    despausarBot(normTel);
+    if (normTel !== telefono) despausarBot(telefono);
     res.json({ ok: true, mensaje: `Bot reactivado exitosamente para ${telefono}.` });
 });
 
