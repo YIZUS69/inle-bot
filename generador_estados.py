@@ -265,6 +265,25 @@ def dibujar_cabecera_minimalista(img, draw):
     draw.text((540, 400), "Diagnóstico Citopatológico · Dra. Aramís Romero", fill=COLOR_MUTED, font=get_font(24, bold=False), anchor="mt")
 
 
+def _dibujar_logo_whatsapp(draw, cx, cy, r=15):
+    """Dibuja un icono limpio de WhatsApp (globo verde con teléfono blanco) centrado en (cx, cy)."""
+    wa_green = "#25D366"
+    # Globo circular + colita inferior izquierda
+    draw.ellipse([(cx - r, cy - r), (cx + r, cy + r)], fill=wa_green)
+    draw.polygon([
+        (cx - r + 2, cy + r - 3),
+        (cx - r - 3, cy + r + 3),
+        (cx - 2, cy + r - 1),
+    ], fill=wa_green)
+    # Aro blanco interior del globo
+    ri = r - 3
+    draw.ellipse([(cx - ri, cy - ri), (cx + ri, cy + ri)], outline="#FFFFFF", width=2)
+    # Auricular de teléfono estilizado en blanco
+    draw.arc([(cx - 6, cy - 6), (cx + 6, cy + 6)], start=35, end=215, fill="#FFFFFF", width=3)
+    draw.ellipse([(cx - 6, cy - 5), (cx - 2, cy - 1)], fill="#FFFFFF")
+    draw.ellipse([(cx + 1, cy + 2), (cx + 5, cy + 6)], fill="#FFFFFF")
+
+
 def dibujar_pie_minimalista(draw, y_top=1510):
     """Pie discreto y aireado por encima de la barra inferior de WhatsApp."""
     draw.line([(160, y_top), (920, y_top)], fill=COLOR_SUBTLE, width=2)
@@ -275,12 +294,22 @@ def dibujar_pie_minimalista(draw, y_top=1510):
         font=get_font(23, bold=False),
         anchor="mt",
     )
+    tel_txt = "(0426) 960.18.58"
+    tel_font = get_font(28, bold=True)
+    bbox = draw.textbbox((0, 0), tel_txt, font=tel_font)
+    tw = bbox[2] - bbox[0]
+    icon_r = 15
+    gap = 12
+    total_w = (icon_r * 2) + gap + tw
+    start_x = 540 - total_w // 2
+    cy = y_top + 76
+    _dibujar_logo_whatsapp(draw, start_x + icon_r, cy, r=icon_r)
     draw.text(
-        (540, y_top + 60),
-        "(0426) 960.18.58",
+        (start_x + (icon_r * 2) + gap, cy),
+        tel_txt,
         fill=COLOR_INK,
-        font=get_font(28, bold=True),
-        anchor="mt",
+        font=tel_font,
+        anchor="lm",
     )
 
 
