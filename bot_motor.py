@@ -193,6 +193,8 @@ REEMPLAZOS_COLOQUIALES = {
     r'\bnumero\b': 'telefono',
 
     # Saludos venezolanos comunes
+    r'\bbendecido\s*dia\b': 'hola',
+    r'\bfeliz\s*dia\b': 'hola',
     r'\bepale\b': 'hola',
     r'\bola\b': 'hola',
     r'\bholas\b': 'hola',
@@ -270,6 +272,34 @@ def responder_mensaje(mensaje_usuario):
         return respuestas.get("opcion_5_atencion_humana")
 
     # -------------------------------------------------------------
+    # 1.5. DETECCIÓN DE DATOS DE CONSULTA DE RESULTADOS (Cédula / Fecha)
+    # -------------------------------------------------------------
+    raw_txt = (mensaje_usuario or "").strip()
+    tiene_fecha = bool(re.search(r'\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b', raw_txt))
+    tiene_cedula = bool(re.search(r'(?<!\d)(?:\d{1,2}\.?\d{3}\.?\d{3}|\d{6,9})(?!\d)', raw_txt))
+    if tiene_fecha or tiene_cedula:
+        return (
+            "✅ *Datos recibidos.*\n\n"
+            "Hemos recibido su información. Nuestro personal está verificando su estudio en el sistema y le atenderá por este mismo medio.\n\n"
+            "_Gracias por su paciencia._"
+        )
+
+    # -------------------------------------------------------------
+    # 1.6. MENSAJES DE SEGUIMIENTO / AVISO / RECLAMO (Atención Humana)
+    # -------------------------------------------------------------
+    palabras_seguimiento = [
+        'manana paso', 'paso a retirar', 'lunes paso', 'en cualquier momento',
+        'no he podido', 'en electronico', 'expiro', 'hace un mes',
+        'me dijeron', 'saber sobre'
+    ]
+    if any(p in limpio for p in palabras_seguimiento):
+        return (
+            "✅ *Mensaje recibido.*\n\n"
+            "Hemos recibido su mensaje. Nuestro personal revisará su caso y le responderá por este mismo medio a la brevedad.\n\n"
+            "_Gracias por su paciencia._"
+        )
+
+    # -------------------------------------------------------------
     # 2. FOTOS DE ÓRDENES MÉDICAS Y FRASCOS DE MUESTRAS
     # -------------------------------------------------------------
     palabras_foto = ['foto', 'imagen', 'adjunto', 'adjunta', 'captura', 'orden medica', 'frasco de muestra', 'foto muestra', 'foto orden']
@@ -279,12 +309,18 @@ def responder_mensaje(mensaje_usuario):
     # -------------------------------------------------------------
     # 2. PRECIOS, COSTOS, PRESUPUESTO Y MÉTODOS DE PAGO
     # -------------------------------------------------------------
-    palabras_precios = [
-        'precio', 'precios', 'costo', 'costos', 'presupuesto', 'cotizacion', 'dolar', 'dls', 'bolivares', 
-        'pago', 'pagar', 'cuanto', 'tarifa', 'tarifas', 'punto', 'zelle', 'transferencia', 'bcv',
-        'efectivo', 'pago movil', 'divisa', 'divisas', 'cuesta', 'cuestan', 'vale', 'valen', 'cobran', 'cobra'
+    palabras_precios_estrictas = [
+        'precio', 'precios', 'costo', 'costos', 'presupuesto', 'cotizacion',
+        'tarifa', 'tarifas', 'cuanto', 'cuesta', 'cuestan', 'vale', 'valen',
+        'cobran', 'cobra', 'bcv', 'pago movil', 'zelle'
     ]
-    if _contiene_palabra(limpio, palabras_precios):
+    palabras_precios_generales = [
+        'dolar', 'dls', 'bolivares', 'pago', 'pagar', 'punto',
+        'transferencia', 'efectivo', 'divisa', 'divisas'
+    ]
+    if _contiene_palabra(limpio, palabras_precios_estrictas) or (
+        len(limpio) <= 160 and _contiene_palabra(limpio, palabras_precios_generales)
+    ):
         return respuestas.get("precios_info")
 
     # -------------------------------------------------------------
@@ -351,12 +387,12 @@ def responder_mensaje(mensaje_usuario):
         return respuestas.get("opcion_1_servicios")
 
     # -------------------------------------------------------------
-    # 9. SALUDOS
+    # 9. SALUDOS (Solo si es un saludo corto, no una frase larga)
     # -------------------------------------------------------------
     palabras_saludos = [
         'hola', 'buenas', 'buen dia', 'buenos dias', 'buenas tardes', 'buenas noches'
     ]
-    if _contiene_palabra(limpio, palabras_saludos):
+    if len(limpio.split()) <= 4 and _contiene_palabra(limpio, palabras_saludos):
         return respuestas.get("menu_principal")
 
     # -------------------------------------------------------------

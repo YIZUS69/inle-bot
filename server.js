@@ -221,6 +221,7 @@ function guardarContacto(jid) {
 // ==============================================================================
 const pausasPath = path.join(__dirname, 'pausas_bot.json');
 let pausasBot = {};
+const esperandoDatosConsulta = new Set();
 
 function cargarPausas() {
     try {
@@ -923,12 +924,26 @@ async function conectarWhatsApp() {
         if (type !== 'notify') return;
 
         for (const msg of messages) {
-            if (!msg.message || msg.key.fromMe) continue;
+            if (!msg.message) continue;
 
             const from = msg.key.remoteJid;
             const fromAlt = msg.key.remoteJidAlt || msg.key.senderPn || '';
             const replyTarget = fromAlt && fromAlt.endsWith('@s.whatsapp.net') ? fromAlt : from;
             if (!from || from.endsWith('@g.us') || from.includes('broadcast')) continue;
+
+            // Si el mensaje lo envió un humano desde el celular o WhatsApp Web (no está en sentMessagesCache),
+            // silenciar el bot automáticamente hasta mañana para ese paciente.
+            if (msg.key.fromMe) {
+                const msgId = msg.key.id || '';
+                if (!sentMessagesCache.has(msgId)) {
+                    if (!estaEnPausa(from)) {
+                        console.log(`👩‍⚕️ [RESPUESTA HUMANA A +${replyTarget.split('@')[0]}] Bot silenciado hasta mañana para no interrumpir.`);
+                        pausarHastaSiguienteDia(from, 'Respuesta manual del personal');
+                        if (fromAlt) pausarHastaSiguienteDia(fromAlt, 'Respuesta manual del personal');
+                    }
+                }
+                continue;
+            }
 
             guardarContacto(from);
             if (fromAlt) guardarContacto(fromAlt);
@@ -986,17 +1001,35 @@ async function conectarWhatsApp() {
             console.log(`\n📩 [MENSAJE DE ${nombre} (+${remitente})]: "${texto}"`);
 
             try {
-                const respuesta = await consultarBotPython(texto);
+                let respuesta;
+                if (esperandoDatosConsulta.has(from) || (fromAlt && esperandoDatosConsulta.has(fromAlt))) {
+                    esperandoDatosConsulta.delete(from);
+                    if (fromAlt) esperandoDatosConsulta.delete(fromAlt);
+                    respuesta = "✅ *Datos recibidos.*\n\nHemos recibido su información. Nuestro personal está verificando su estudio en el sistema y le atenderá por este mismo medio.\n\n_Gracias por su paciencia._";
+                } else {
+                    respuesta = await consultarBotPython(texto);
+                }
+
                 console.log(`🤖 [RESPUESTA INLE]:\n${respuesta.substring(0, 100)}...\n`);
                 const sentReply = await sock.sendMessage(from, { text: respuesta }, { quoted: msg });
                 storeSentMessage(sentReply);
 
+                if (respuesta.includes("CONSULTA DE RETIRO O ESTATUS DE RESULTADOS")) {
+                    esperandoDatosConsulta.add(from);
+                    if (fromAlt) esperandoDatosConsulta.add(fromAlt);
+                    if (esperandoDatosConsulta.size > 500) {
+                        esperandoDatosConsulta.clear();
+                    }
+                }
+
                 const esAtencionHumana = respuesta.includes("ATENCIÓN PERSONALIZADA") ||
-                                         respuesta.includes("Hemos registrado su solicitud para hablar con nuestro equipo");
+                                         respuesta.includes("Hemos registrado su solicitud para hablar con nuestro equipo") ||
+                                         respuesta.includes("Datos recibidos.") ||
+                                         respuesta.includes("Mensaje recibido.");
 
                 if (esAtencionHumana) {
-                    pausarHastaSiguienteDia(from, 'Transferencia a humano');
-                    if (fromAlt) pausarHastaSiguienteDia(fromAlt, 'Transferencia a humano');
+                    pausarHastaSiguienteDia(from, 'Datos recibidos / Atención humana');
+                    if (fromAlt) pausarHastaSiguienteDia(fromAlt, 'Datos recibidos / Atención humana');
                 }
             } catch (err) {
                 console.error('[Error respondiendo mensaje]:', err);
