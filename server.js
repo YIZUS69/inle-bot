@@ -127,6 +127,25 @@ let isClosingBot = false;
 
 // Cache de mensajes enviados para responder solicitudes retry-receipt de Signal/Baileys
 const sentMessagesCache = new Map();
+// Ventana corta para evitar que un envío automático de API/SIAP sea confundido con respuesta manual humana
+const recentApiSendTimestamps = new Map();
+function markRecentApiSend(jid) {
+    try {
+        if (!jid) return;
+        const clean = String(jid).split('@')[0].split(':')[0].replace(/\D/g, '') || String(jid);
+        recentApiSendTimestamps.set(clean, Date.now());
+        if (recentApiSendTimestamps.size > 300) {
+            const firstKey = recentApiSendTimestamps.keys().next().value;
+            if (firstKey) recentApiSendTimestamps.delete(firstKey);
+        }
+    } catch (e) {}
+}
+function isRecentApiSend(jid) {
+    if (!jid) return false;
+    const clean = String(jid).split('@')[0].split(':')[0].replace(/\D/g, '') || String(jid);
+    const ts = recentApiSendTimestamps.get(clean);
+    return !!(ts && (Date.now() - ts) < 15000);
+}
 function storeSentMessage(msgObj) {
     try {
         const id = msgObj?.key?.id;
@@ -931,11 +950,11 @@ async function conectarWhatsApp() {
             const replyTarget = fromAlt && fromAlt.endsWith('@s.whatsapp.net') ? fromAlt : from;
             if (!from || from.endsWith('@g.us') || from.includes('broadcast')) continue;
 
-            // Si el mensaje lo envió un humano desde el celular o WhatsApp Web (no está en sentMessagesCache),
-            // silenciar el bot automáticamente hasta mañana para ese paciente.
+            // Si el mensaje lo envió un humano desde el celular o WhatsApp Web (no está en sentMessagesCache
+            // ni corresponde a un envío reciente de la API/SIAP), silenciar el bot automáticamente hasta mañana.
             if (msg.key.fromMe) {
                 const msgId = msg.key.id || '';
-                if (!sentMessagesCache.has(msgId)) {
+                if (!sentMessagesCache.has(msgId) && !isRecentApiSend(from) && !(fromAlt && isRecentApiSend(fromAlt))) {
                     if (!estaEnPausa(from)) {
                         console.log(`👩‍⚕️ [RESPUESTA HUMANA A +${replyTarget.split('@')[0]}] Bot silenciado hasta mañana para no interrumpir.`);
                         pausarHastaSiguienteDia(from, 'Respuesta manual del personal');
@@ -1146,6 +1165,7 @@ async function publicarEstadosHoy(origen = 'manual') {
 
     for (const target of targets) {
         let enviadosEnChat = 0;
+        markRecentApiSend(target.jid);
         for (const archivo of archivos) {
             const rutaImg = path.join(estadosDir, archivo);
             try {
@@ -1579,6 +1599,7 @@ app.post(['/api/enviar-documento', '/whatsapp/api/enviar-documento'], requireApi
         }
 
         guardarContacto(jid);
+        markRecentApiSend(jid);
 
         const safeFileName = path.basename(fileName || 'Informe_Medico.pdf');
         const mime = safeFileName.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
@@ -1623,14 +1644,16 @@ app.post(['/api/enviar-mensaje', '/whatsapp/api/enviar-mensaje'], requireApiAuth
             return res.status(400).json({ ok: false, error: `El número +${waNumber} no tiene WhatsApp activo.` });
         }
 
-        // Los mensajes enviados explícitamente desde TORK (/api/enviar-mensaje) son notificaciones oficiales
-        // del sistema y NO deben ser bloqueados por la pausa del chatbot conversacional.
-        if (req.body?.respetarPausa === true && (estaEnPausa(jid) || estaEnPausa(waNumber))) {
+        // Los mensajes enviados explícitamente desde TORK (/api/enviar-mensaje) con prioridad=true
+        // o sin respetarPausa=true son notificaciones oficiales del sistema y NO se bloquean aunque el chat esté silenciado.
+        const esPrioritario = req.body?.prioridad === true || req.body?.respetarPausa !== true;
+        if (!esPrioritario && (estaEnPausa(jid) || estaEnPausa(waNumber))) {
             addWaLog('msg_silenced', { phone: maskPhone(waNumber) });
             return res.json({ ok: false, silenciado: true, mensaje: `Chat +${waNumber} en silencio hasta mañana.` });
         }
 
         guardarContacto(jid);
+        markRecentApiSend(jid);
 
         const sentText = await sock.sendMessage(jid, { text: mensaje });
         storeSentMessage(sentText);
