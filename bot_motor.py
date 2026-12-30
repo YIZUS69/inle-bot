@@ -234,9 +234,6 @@ def normalizar_texto_robusto(texto):
     # Limpieza final de espacios
     return ' '.join(txt.split())
 
-def _contiene_palabra(texto_limpio, palabras):
-    return any(re.search(rf'\b{re.escape(p)}\b', texto_limpio) for p in palabras)
-
 def responder_mensaje(mensaje_usuario):
     """
     Analiza el mensaje normalizado del paciente y clasifica la intención con altísima tolerancia.
@@ -270,10 +267,23 @@ def responder_mensaje(mensaje_usuario):
         return respuestas.get("opcion_5_atencion_humana")
 
     # -------------------------------------------------------------
+    # 1.5. DETECCIÓN DE DATOS DE CONSULTA DE RESULTADOS (Cédula / Fecha)
+    # -------------------------------------------------------------
+    raw_txt = (mensaje_usuario or "").strip()
+    tiene_fecha = bool(re.search(r'\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b', raw_txt))
+    tiene_cedula = bool(re.search(r'(?<!\d)(?:\d{1,2}\.?\d{3}\.?\d{3}|\d{6,9})(?!\d)', raw_txt))
+    if tiene_fecha or tiene_cedula:
+        return (
+            "✅ *Datos recibidos.*\n\n"
+            "Hemos recibido su información. Nuestro personal está verificando su estudio en el sistema y le atenderá por este mismo medio.\n\n"
+            "_Gracias por su paciencia._"
+        )
+
+    # -------------------------------------------------------------
     # 2. FOTOS DE ÓRDENES MÉDICAS Y FRASCOS DE MUESTRAS
     # -------------------------------------------------------------
     palabras_foto = ['foto', 'imagen', 'adjunto', 'adjunta', 'captura', 'orden medica', 'frasco de muestra', 'foto muestra', 'foto orden']
-    if _contiene_palabra(limpio, palabras_foto):
+    if any(p in limpio for p in palabras_foto):
         return respuestas.get("recepcion_foto_muestra")
 
     # -------------------------------------------------------------
@@ -284,7 +294,7 @@ def responder_mensaje(mensaje_usuario):
         'pago', 'pagar', 'cuanto', 'tarifa', 'tarifas', 'punto', 'zelle', 'transferencia', 'bcv',
         'efectivo', 'pago movil', 'divisa', 'divisas', 'cuesta', 'cuestan', 'vale', 'valen', 'cobran', 'cobra'
     ]
-    if _contiene_palabra(limpio, palabras_precios):
+    if any(p in limpio for p in palabras_precios):
         return respuestas.get("precios_info")
 
     # -------------------------------------------------------------
@@ -294,7 +304,7 @@ def responder_mensaje(mensaje_usuario):
         'tiempo', 'dias', 'tarda', 'tardanza', 'demora', 'cuando entregan', 
         'cuanto dura', 'lapso', 'cuantos dias'
     ]
-    if _contiene_palabra(limpio, palabras_tiempo):
+    if any(p in limpio for p in palabras_tiempo):
         return respuestas.get("tiempos_entrega")
 
     # -------------------------------------------------------------
@@ -304,7 +314,7 @@ def responder_mensaje(mensaje_usuario):
         'requisitos', 'formol', 'frasco', 'fijador', 'conservar', 'orden', 
         'llevar muestra', 'entregar muestra', 'alcohol', 'suero'
     ]
-    if _contiene_palabra(limpio, palabras_requisitos):
+    if any(p in limpio for p in palabras_requisitos):
         return respuestas.get("opcion_2_requisitos")
 
     # -------------------------------------------------------------
@@ -316,18 +326,18 @@ def responder_mensaje(mensaje_usuario):
     ]
     palabras_ubicacion = [
         'ubicacion', 'donde', 'queda', 'direccion', 'llegar', 'sede', 'multicentro', 
-        'bicentenario', 'maturin', 'mapa', 'maps', 'croquis', 'coordenadas'
+        'bicentenario', 'maturin', 'mapa', 'maps', 'croquis'
     ]
-    if _contiene_palabra(limpio, palabras_horarios) or _contiene_palabra(limpio, palabras_ubicacion):
+    if any(p in limpio for p in palabras_horarios) or any(p in limpio for p in palabras_ubicacion):
         return respuestas.get("opcion_3_horarios_ubicacion")
 
     # -------------------------------------------------------------
     # 6. CONSULTA DE RESULTADOS O INFORMES LISTOS
     # -------------------------------------------------------------
     palabras_resultados = [
-        'resultado', 'informe', 'retiro', 'retirar', 'salio', 'examen'
+        'resultado', 'informe', 'listo', 'retiro', 'retirar', 'salio', 'examen'
     ]
-    if _contiene_palabra(limpio, palabras_resultados):
+    if any(p in limpio for p in palabras_resultados):
         return respuestas.get("opcion_4_consulta_informe")
 
     # -------------------------------------------------------------
@@ -337,7 +347,7 @@ def responder_mensaje(mensaje_usuario):
         'doctora', 'aramis', 'patologo', 'secretaria', 'asistente', 'humano', 
         'persona', 'hablar', 'llamar', 'telefono', 'contacto'
     ]
-    if _contiene_palabra(limpio, palabras_humanas):
+    if any(p in limpio for p in palabras_humanas):
         return respuestas.get("opcion_5_atencion_humana")
 
     # -------------------------------------------------------------
@@ -347,7 +357,7 @@ def responder_mensaje(mensaje_usuario):
         'servicio', 'servicios', 'citologia', 'biopsia', 'paaf', 'vph', 'inmuno', 
         'inmunohistoquimica', 'estudios', 'papanicolaou'
     ]
-    if _contiene_palabra(limpio, palabras_servicios):
+    if any(p in limpio for p in palabras_servicios):
         return respuestas.get("opcion_1_servicios")
 
     # -------------------------------------------------------------
@@ -356,7 +366,7 @@ def responder_mensaje(mensaje_usuario):
     palabras_saludos = [
         'hola', 'buenas', 'buen dia', 'buenos dias', 'buenas tardes', 'buenas noches'
     ]
-    if _contiene_palabra(limpio, palabras_saludos):
+    if any(p in limpio for p in palabras_saludos):
         return respuestas.get("menu_principal")
 
     # -------------------------------------------------------------
@@ -366,7 +376,7 @@ def responder_mensaje(mensaje_usuario):
         'gracias', 'muchas gracias', 'agradecido', 'perfecto', 'ok', 'vale', 
         'fino', 'chevere', 'listo', 'excelente'
     ]
-    if _contiene_palabra(limpio, palabras_gracias):
+    if any(p in limpio for p in palabras_gracias):
         return "Con mucho gusto. En *Diagnóstico Citopatológico INLE, C.A.* estamos para servirle. Si desea hacer otra consulta, escriba *MENU* o *PRECIOS*."
 
     # -------------------------------------------------------------
