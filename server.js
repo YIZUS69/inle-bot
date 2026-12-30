@@ -1148,12 +1148,10 @@ async function publicarEstadosHoy(origen = 'manual') {
         let enviadosEnChat = 0;
         for (const archivo of archivos) {
             const rutaImg = path.join(estadosDir, archivo);
-            const caption = leerCaptionEstado(archivo);
             try {
                 const buffer = fs.readFileSync(rutaImg);
                 const sentImg = await sock.sendMessage(target.jid, {
                     image: buffer,
-                    caption: caption,
                 });
                 storeSentMessage(sentImg);
                 enviosOk++;
