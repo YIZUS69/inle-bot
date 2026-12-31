@@ -1213,11 +1213,11 @@ async function publicarEstadosHoy(origen = 'manual') {
     };
 }
 
-// Programador Cron: Todos los días a las 5:00 PM (17:00 hora oficial Venezuela)
+// Programador Cron: Todos los días a las 5:00 AM (05:00 hora oficial Venezuela)
 function iniciarCronsBot() {
-    cron.schedule('0 17 * * *', () => {
-        console.log('\n[17:00 VE DETECTADO] Enviando estados diarios al chat propio y 04249175106...');
-        publicarEstadosHoy('cron_5pm');
+    cron.schedule('0 5 * * *', () => {
+        console.log('\n[05:00 AM VE DETECTADO] Enviando estados diarios al chat propio y 04249175106...');
+        publicarEstadosHoy('cron_5am');
     }, {
         timezone: "America/Caracas"
     });
@@ -1273,7 +1273,7 @@ app.get(['/', '/whatsapp'], async (req, res) => {
                     Número en línea: +${connectedPhone}
                 </div>
                 <p class="text-[11px] text-emerald-800/80 mt-3 font-medium">
-                    Envío automático diario a las <strong>5:00 PM (VE)</strong> al chat propio ("Tú") y al <strong>0424-9175106</strong> para reenviar a Mi Estado.
+                    Envío automático diario a las <strong>5:00 AM (VE)</strong> al chat propio ("Tú") y al <strong>0424-9175106</strong> para reenviar a Mi Estado.
                 </p>
                 <p class="text-[10px] text-emerald-800/70 mt-1">
                     🧹 Limpieza automática de caché expirado cada <strong>domingo 3:00 AM (VE)</strong> (conserva su sesión activa).
